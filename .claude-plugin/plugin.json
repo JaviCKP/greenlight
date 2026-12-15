@@ -1,0 +1,34 @@
+{
+  "name": "greenlight",
+  "version": "1.0.0",
+  "description": "Green CI at light speed: full Agent Plugin with slash commands (/greenlight:audit, /greenlight:ci, /greenlight:brittle), zero-dependency stack & CI auditors, and 5-layer skills to push test suites and GitHub Actions pipelines toward the hardware floor without weakening assertions or isolation.",
+  "author": {
+    "name": "JaviCKP",
+    "url": "https://github.com/JaviCKP"
+  },
+  "repository": "https://github.com/JaviCKP/greenlight",
+  "homepage": "https://github.com/JaviCKP/greenlight#readme",
+  "license": "MIT",
+  "keywords": [
+    "agent-plugin",
+    "agent-skills",
+    "claude-code",
+    "testing",
+    "ci",
+    "pytest",
+    "vitest",
+    "bun",
+    "playwright",
+    "golang",
+    "rust",
+    "cargo-nextest",
+    "postgresql",
+    "duckdb",
+    "oxlint",
+    "tsgo",
+    "github-actions",
+    "performance"
+  ],
+  "commands": "./commands/",
+  "skills": "./skills/"
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "greenlight",
+  "owner": {
+    "name": "JaviCKP",
+    "url": "https://github.com/JaviCKP"
+  },
+  "metadata": {
+    "description": "Green CI at light speed — full Agent Plugin (slash commands, stdlib diagnostic scripts, and 5-layer skills) to push test suites and CI pipelines toward the hardware floor without weakening assertions or isolation.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "greenlight",
+      "description": "Slash commands (/greenlight:audit, /greenlight:ci, /greenlight:brittle), stdlib stack & CI diagnostic scripts, and 5-layer acceleration skills across Python, TypeScript/Vitest/Bun, Playwright, Go, Rust, and JVM.",
+      "version": "1.0.0",
+      "source": "./",
+      "homepage": "https://github.com/JaviCKP/greenlight#readme",
+      "repository": "https://github.com/JaviCKP/greenlight",
+      "license": "MIT",
+      "category": "testing",
+      "tags": [
+        "testing",
+        "ci-cd",
+        "performance",
+        "pytest",
+        "vitest",
+        "playwright",
+        "go",
+        "rust",
+        "github-actions"
+      ]
+    }
+  ]
+}
