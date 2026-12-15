@@ -26,16 +26,17 @@ Treat slow test suites as bugs and eliminate them in **one complete pass**: run 
 
 ## Step 1: Complete 5-Layer Diagnostic Sweep (Mandatory Before Any Edit)
 
-### 1A. Run Instant Stack & CI Telemetry First (Before Manual Grepping)
+### 1A. Run Instant Stack, Test & CI Telemetry First (Before Manual Grepping)
 
 Always invoke Greenlight's zero-dependency stdlib scripts first (`<plugin_root>` is `${CLAUDE_PLUGIN_ROOT}` in Claude Code or this plugin's directory in Antigravity/Cursor/Codex/OpenCode):
 
 ```bash
 python <plugin_root>/scripts/detect_stack.py .
+python <plugin_root>/scripts/audit_tests.py .
 python <plugin_root>/scripts/audit_ci.py .
 ```
 
-Use the emitted stack list, DB/runner clues, baseline commands, and CI findings to jump straight into deep profiling — no blind grepping.
+Use the emitted stack list, test antipattern findings (including the Vitest `isolate: false` partition map), baseline commands, and CI findings to jump straight into deep profiling — no blind grepping.
 
 ### 1B. Capture Baseline & Deep Hotspots for the Repo's Stack(s)
 

@@ -47,13 +47,17 @@ Follow this checklist whenever writing tests for a new feature or bug fix:
 
 When auditing an existing suite that constantly breaks on unrelated PRs or wastes CI minutes verifying trivia:
 
-1. **Classify every suspect test strictly into one of two buckets:**
+1. **Run instant static telemetry first** (`<plugin_root>` is `${CLAUDE_PLUGIN_ROOT}` in Claude Code or this plugin's directory in Antigravity/Cursor/Codex/OpenCode) to surface hardcoded counts, skips, sleeps, and the Vitest `isolate: false` split in <100ms:
+   ```bash
+   python <plugin_root>/scripts/audit_tests.py .
+   ```
+2. **Classify every suspect test strictly into one of two buckets:**
    - **`KEEP_STRICT` (Never relax):** Security boundaries, RLS/multi-tenant isolation, ACL/role checks, forbidden-action denials, wire/API schema conformance, cryptographic/canonical hashes, data-loss/migration safety, append-only audit guards.
    - **`SAFE_TO_RELAX` (Refactor to structural/behavioral invariant):** Hardcoded magic counts (`len(tools) == 36`), duplicated registries (`EXPECTED_DJANGO_APPS`, mirrored UI component lists), exact snapshot dumps of volatile HTML/CSS, assertions testing third-party framework internals, redundant E2E permutations duplicating unit coverage.
-2. **Refactor — never blindly delete:**
+3. **Refactor — never blindly delete:**
    - Replace hardcoded counts/lists with **structural invariants** (all registered items satisfy contract X, no duplicates, forbidden items absent, required core subset `CORE <= registered`).
    - Consolidate duplicate setup-heavy tests into 1 table-driven test (`@pytest.mark.parametrize`, `it.each`, Go `t.Run` table) sharing a read-only fixture.
-3. **Document every audit decision:** For each changed test, state in one line *what brittle coupling was removed* and *what invariant is still enforced*.
+4. **Document every audit decision:** For each changed test, state in one line *what brittle coupling was removed* and *what invariant is still enforced*.
 
 ---
 

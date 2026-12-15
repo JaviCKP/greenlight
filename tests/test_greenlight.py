@@ -17,7 +17,9 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import audit_ci  # noqa: E402
+import audit_tests  # noqa: E402
 import detect_stack  # noqa: E402
+import guardrail_hook  # noqa: E402
 
 EXPECTED_REPO_URL = "https://github.com/JaviCKP/greenlight"
 
@@ -111,8 +113,26 @@ class ManifestAndContentTests(unittest.TestCase):
         self.assertEqual(claude_manifest.get("skills"), "./skills/")
         self.assertTrue((REPO_ROOT / claude_manifest["commands"]).is_dir())
         self.assertTrue((REPO_ROOT / claude_manifest["skills"]).is_dir())
-        for disallowed in ("displayName", "source", "category"):
+        for disallowed in ("displayName", "source", "category", "hooks"):
             self.assertNotIn(disallowed, claude_manifest)
+
+        # Auto-discovered hooks/hooks.json validation
+        hooks_path = REPO_ROOT / "hooks" / "hooks.json"
+        self.assertTrue(hooks_path.is_file(), "Missing hooks/hooks.json")
+        hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(hooks_doc.get("hooks"), dict)
+        post_hooks = hooks_doc["hooks"].get("PostToolUse")
+        self.assertIsInstance(post_hooks, list)
+        self.assertGreaterEqual(len(post_hooks), 1)
+        matcher_entry = post_hooks[0]
+        self.assertEqual(matcher_entry.get("matcher"), "Edit|Write")
+        cmd_hooks = matcher_entry.get("hooks", [])
+        self.assertGreaterEqual(len(cmd_hooks), 1)
+        self.assertEqual(cmd_hooks[0].get("type"), "command")
+        self.assertIn(
+            "${CLAUDE_PLUGIN_ROOT}/scripts/guardrail_hook.py",
+            cmd_hooks[0].get("command", ""),
+        )
 
         # Marketplace checks
         plugins = marketplace.get("plugins", [])
@@ -145,17 +165,30 @@ class ManifestAndContentTests(unittest.TestCase):
             self.assertEqual(fm.get("name"), sdir.name)
             self.assertTrue(fm.get("description"), f"Empty description in {skill_md}")
 
-        # Verify diagnostic scripts are wired into test-speed-audit and ci-turbo
+        # Verify diagnostic scripts are wired into skills and commands
         tsa_text = (skills_dir / "test-speed-audit" / "SKILL.md").read_text(
             encoding="utf-8"
         )
         ci_text = (skills_dir / "ci-turbo" / "SKILL.md").read_text(
             encoding="utf-8"
         )
+        hst_text = (skills_dir / "high-signal-tests" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        audit_cmd = (REPO_ROOT / "commands" / "audit.md").read_text(
+            encoding="utf-8"
+        )
+        brittle_cmd = (REPO_ROOT / "commands" / "brittle.md").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("scripts/detect_stack.py", tsa_text)
+        self.assertIn("scripts/audit_tests.py", tsa_text)
         self.assertIn("scripts/audit_ci.py", tsa_text)
         self.assertIn("scripts/audit_ci.py", ci_text)
         self.assertIn("scripts/detect_stack.py", ci_text)
+        self.assertIn("scripts/audit_tests.py", hst_text)
+        self.assertIn("scripts/audit_tests.py", audit_cmd)
+        self.assertIn("scripts/audit_tests.py", brittle_cmd)
 
     def test_commands_frontmatter_and_presence(self) -> None:
         commands_dir = REPO_ROOT / "commands"
@@ -176,8 +209,10 @@ class ManifestAndContentTests(unittest.TestCase):
             )
 
     def test_relative_markdown_links_resolve(self) -> None:
-        md_files = sorted((REPO_ROOT / "skills").rglob("*.md")) + sorted(
-            (REPO_ROOT / "commands").rglob("*.md")
+        md_files = (
+            [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"]
+            + sorted((REPO_ROOT / "skills").rglob("*.md"))
+            + sorted((REPO_ROOT / "commands").rglob("*.md"))
         )
         self.assertGreater(len(md_files), 0)
 
@@ -561,6 +596,295 @@ jobs:
         self.assertEqual(rc, 0, f"Own CI findings: {data['findings']}")
         self.assertEqual(data["workflows_scanned"], [".github/workflows/ci.yml"])
         self.assertEqual(data["finding_count"], 0)
+
+
+class AuditTestsSuiteTests(unittest.TestCase):
+    def test_detects_all_antipatterns_and_vitest_partition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "web").mkdir()
+            (root / "go").mkdir()
+            (root / "jvm").mkdir()
+            (root / "crates" / "core" / "tests").mkdir(parents=True)
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "src").mkdir()
+
+            # conftest.py: autouse mktemp IS flagged, session browser/subprocess is NOT
+            (root / "tests" / "conftest.py").write_text(
+                "import subprocess\n"
+                "import pytest\n\n"
+                "@pytest.fixture(autouse=True)\n"
+                "def per_test_dir(tmp_path_factory):\n"
+                "    return tmp_path_factory.mktemp('storm')\n\n"
+                "@pytest.fixture(scope='session')\n"
+                "def shared_browser(pw):\n"
+                "    subprocess.Popen(['server'])\n"
+                "    return pw.chromium.launch()\n",
+                encoding="utf-8",
+            )
+
+            # Python test file with all antipatterns + negative cases
+            (root / "tests" / "test_backend.py").write_text(
+                "import asyncio\n"
+                "import subprocess\n"
+                "import sys\n"
+                "import time\n"
+                "import pytest\n"
+                "import yaml\n\n"
+                "TOP_CFG = yaml.safe_load('a: 1')\n\n"
+                "def test_slow_stuff(page, playwright, files, registered_tools, items):\n"
+                "    # time.sleep(99)\n"
+                "    time.sleep(0.5)\n"
+                "    page.wait_for_timeout(200)\n"
+                "    subprocess.Popen(['python', 'srv.py'])\n"
+                "    subprocess.run([sys.executable, '-m', 'pkg'])\n"
+                "    playwright.chromium.launch()\n"
+                "    for raw in files:\n"
+                "        yaml.safe_load(raw)\n"
+                "    assert len(registered_tools) == 36\n"
+                "    assert len(registered_tools) == 3\n"
+                "    assert len(items) == 10\n\n"
+                "async def test_async_sleep():\n"
+                "    await asyncio.sleep(0.2)\n\n"
+                "@pytest.mark.skip(reason='flaky')\n"
+                "def test_skipped():\n"
+                "    pass\n\n"
+                "@pytest.mark.xfail\n"
+                "def test_xfailed():\n"
+                "    pytest.skip('nested')\n",
+                encoding="utf-8",
+            )
+
+            # JS/TS test files: 2 dom-shared + 1 dom-isolated
+            (root / "web" / "Button.test.tsx").write_text(
+                "test('renders', async ({ page }) => {\n"
+                "  await page.waitForTimeout(300);\n"
+                "  expect(routes.length).toBe(12);\n"
+                "  expect(routes.length).toBe(2);\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "Auth.test.tsx").write_text(
+                "vi.mock('./api');\n"
+                "test.skip('auth flow', () => {});\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "Card.spec.ts").write_text(
+                "// waitForTimeout(500)\n"
+                "/* it.skip('commented', () => {}) */\n"
+                "it('fast', () => { expect(1).toBe(1); });\n",
+                encoding="utf-8",
+            )
+
+            # Go test file mixing t.Parallel() and t.Setenv()
+            (root / "go" / "service_test.go").write_text(
+                "package svc\n"
+                "import \"testing\"\n"
+                "func TestSvc(t *testing.T) {\n"
+                "    t.Parallel()\n"
+                "    t.Setenv(\"MODE\", \"test\")\n"
+                "    t.Skip(\"slow\")\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # Java test file with @DirtiesContext, Thread.sleep, @Disabled
+            (root / "jvm" / "OrderServiceTest.java").write_text(
+                "@DirtiesContext\n"
+                "class OrderServiceTest {\n"
+                "    // Thread.sleep(1000);\n"
+                "    @Disabled\n"
+                "    void slow() throws Exception {\n"
+                "        Thread.sleep(50);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # Rust integration test under tests/
+            (root / "crates" / "core" / "tests" / "integration.rs").write_text(
+                "#[test]\n#[ignore]\nfn slow_db() {}\n",
+                encoding="utf-8",
+            )
+
+            # Must be ignored: node_modules and non-test source file
+            (root / "node_modules" / "pkg" / "bad.test.ts").write_text(
+                "page.waitForTimeout(999);\n", encoding="utf-8"
+            )
+            (root / "src" / "app.py").write_text(
+                "import time\ntime.sleep(5)\n", encoding="utf-8"
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_advisory = audit_tests.main([str(root), "--json"])
+            self.assertEqual(rc_advisory, 0)
+            data = json.loads(buf.getvalue())
+
+            buf_strict = io.StringIO()
+            with redirect_stdout(buf_strict):
+                rc_strict = audit_tests.main([str(root), "--strict"])
+            self.assertEqual(rc_strict, 1)
+            self.assertIn("Vitest `isolate: false` Partition Map", buf_strict.getvalue())
+
+            # Verify ignored files were excluded
+            flagged_files = {f["file"] for f in data["findings"]}
+            self.assertNotIn("node_modules/pkg/bad.test.ts", flagged_files)
+            self.assertNotIn("src/app.py", flagged_files)
+
+            # Verify conftest session setup did NOT trigger subprocess/browser findings
+            conftest_rules = {
+                f["rule"]
+                for f in data["findings"]
+                if f["file"] == "tests/conftest.py"
+            }
+            self.assertEqual(conftest_rules, {"autouse-mktemp"})
+
+            # Verify all expected rules fired
+            rules = {f["rule"] for f in data["findings"]}
+            expected_rules = {
+                "fixed-sleep",
+                "cold-subprocess",
+                "per-test-browser-launch",
+                "autouse-mktemp",
+                "uncached-yaml-load",
+                "brittle-magic-count",
+                "skipped-test",
+                "spring-dirties-context",
+                "go-setenv-with-parallel",
+            }
+            self.assertEqual(rules, expected_rules)
+
+            # Verify brittle-magic-count skipped small N<=4 and non-registry names
+            magic_findings = [
+                f for f in data["findings"] if f["rule"] == "brittle-magic-count"
+            ]
+            self.assertEqual(len(magic_findings), 2)
+
+            # Verify Vitest partition summary
+            vp = data["vitest_partition"]
+            self.assertEqual(vp["total_js_ts_files"], 3)
+            self.assertEqual(vp["dom_isolated_count"], 1)
+            self.assertEqual(vp["dom_shared_count"], 2)
+            self.assertEqual(vp["dom_isolated_files"], ["web/Auth.test.tsx"])
+            self.assertEqual(
+                vp["dom_shared_files"],
+                ["web/Button.test.tsx", "web/Card.spec.ts"],
+            )
+
+    def test_dogfood_greenlight_own_tests_pass_strict(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = audit_tests.main([str(REPO_ROOT), "--strict", "--json"])
+        data = json.loads(buf.getvalue())
+        self.assertEqual(rc, 0, f"Own test findings: {data['findings']}")
+        self.assertEqual(data["files_scanned"], 1)
+        self.assertEqual(data["finding_count"], 0)
+        self.assertEqual(data["counts_by_severity"]["high"], 0)
+
+    def test_missing_path_returns_exit_2(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = audit_tests.main(["/nonexistent_greenlight_tests_xyz"])
+        self.assertEqual(rc, 2)
+
+
+class GuardrailHookTests(unittest.TestCase):
+    def test_warns_on_newly_introduced_sleeps_and_skips(self) -> None:
+        cases = [
+            ("Edit", "tests/test_api.py", "time.sleep(0.5)", "time.sleep("),
+            ("Edit", "web/login.spec.ts", "await page.waitForTimeout(500);", "waitForTimeout("),
+            ("Edit", "tests/test_ui.py", "page.wait_for_timeout(250)", "wait_for_timeout("),
+            ("Write", "tests/test_auth.py", "@pytest.mark.skip(reason='wip')\ndef test_x(): pass\n", "@pytest.mark.skip"),
+            ("Edit", "web/app.test.tsx", "test.skip('slow', () => {});", "test.skip("),
+            ("Edit", "web/app.test.ts", "it.skip('flaky', () => {});", "it.skip("),
+            ("Edit", "pkg/svc_test.go", "t.Skip(\"later\")", "t.Skip("),
+            ("Write", "crates/app/tests/e2e.rs", "#[test]\n#[ignore]\nfn slow() {}\n", "#[ignore]"),
+        ]
+        for tool_name, fpath, snippet, expected_label in cases:
+            with self.subTest(tool=tool_name, file=fpath, label=expected_label):
+                tool_input: dict[str, object] = {"file_path": fpath}
+                if tool_name == "Write":
+                    tool_input["content"] = snippet
+                else:
+                    tool_input["old_string"] = "assert True"
+                    tool_input["new_string"] = f"assert True\n{snippet}"
+                payload = json.dumps(
+                    {"tool_name": tool_name, "tool_input": tool_input}
+                )
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(payload)
+                self.assertEqual(rc, 0)
+                out = json.loads(buf.getvalue())
+                specific = out["hookSpecificOutput"]
+                self.assertEqual(specific["hookEventName"], "PostToolUse")
+                self.assertIn("Rule #2", specific["additionalContext"])
+                self.assertIn(expected_label, specific["additionalContext"])
+
+    def test_silent_on_existing_code_non_tests_comments_and_clean_edits(self) -> None:
+        silent_payloads = [
+            # Already existed in old_string (reformat / context line)
+            {
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "tests/test_api.py",
+                    "old_string": "time.sleep(0.1)\nassert 1 == 1",
+                    "new_string": "time.sleep(0.1)\nassert 1 == 1\nassert 2 == 2",
+                },
+            },
+            # Non-test file
+            {
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": "src/worker.py",
+                    "content": "import time\ntime.sleep(1)\n",
+                },
+            },
+            # Commented-out lines in Python and TS
+            {
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "tests/test_api.py",
+                    "old_string": "",
+                    "new_string": "# never use time.sleep(1)\nx = 1  # @pytest.mark.skip",
+                },
+            },
+            {
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "web/app.test.ts",
+                    "old_string": "",
+                    "new_string": "// do not call waitForTimeout(100)\nexpect(1).toBe(1);",
+                },
+            },
+            # Clean test edit
+            {
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "tests/test_clean.py",
+                    "old_string": "def test_a():\n    pass",
+                    "new_string": "def test_a():\n    assert 1 + 1 == 2",
+                },
+            },
+        ]
+        for idx, payload in enumerate(silent_payloads):
+            with self.subTest(case=idx):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(json.dumps(payload))
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue().strip(), "")
+
+    def test_never_crashes_or_blocks_on_malformed_stdin(self) -> None:
+        for bad in ("", "   ", "{not valid json", "[]", '{"tool_input": null}'):
+            with self.subTest(bad=bad):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(bad)
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue().strip(), "")
 
 
 if __name__ == "__main__":

@@ -127,9 +127,9 @@ first, then returns one complete plan before any edit.
 
 | Command | Does |
 | :-- | :-- |
-| `/greenlight:audit` | Runs the full five-layer sweep, starting with `detect_stack.py` and the profiler for your stack. Returns one quantified master plan. |
+| `/greenlight:audit` | Runs the full five-layer sweep, starting with `detect_stack.py`, `audit_tests.py`, `audit_ci.py`, and the profiler for your stack. Returns one quantified master plan. |
 | `/greenlight:ci` | Runs `audit_ci.py` over `.github/workflows/*.yml`, maps the critical path, and returns one CI plan. |
-| `/greenlight:brittle` | Sorts brittle tests into `KEEP_STRICT` and `SAFE_TO_RELAX`. Never touches a security, RLS, ACL or schema invariant. |
+| `/greenlight:brittle` | Runs `audit_tests.py` and sorts brittle tests into `KEEP_STRICT` and `SAFE_TO_RELAX`. Never touches a security, RLS, ACL or schema invariant. |
 
 ### Scripts
 
@@ -143,6 +143,39 @@ Python standard library only. Windows, macOS and Linux. Each finishes in under 0
   and flags serial `needs:` chains, missing `concurrency: cancel-in-progress`,
   Chromium installed in jobs that never open a browser, missing caches,
   `CARGO_INCREMENTAL` fighting `sccache`, and a global Go `-count=1`.
+- [`scripts/audit_tests.py`](scripts/audit_tests.py) scans test files across
+  Python, TypeScript/JS, Go, Java and Rust for fixed sleeps, cold subprocess and
+  per-test browser launches, `autouse` `mktemp` storms, uncached YAML loads in
+  loops, brittle magic counts (`>= 5`), skipped tests, `@DirtiesContext`, and Go
+  `t.Setenv` + `t.Parallel`. For JS/TS suites it also prints a Vitest
+  `isolate: false` partition map (`dom-shared` vs. `dom-isolated`).
+
+```text
+$ python scripts/detect_stack.py . && python scripts/audit_ci.py . && python scripts/audit_tests.py .
+Greenlight Stack Detection (12.7ms) — python, typescript-js, playwright | db: postgres | runners: pytest, uv, vitest
+Greenlight CI Audit (1.2ms) — 3 findings:
+  [HIGH] [missing-concurrency] .github/workflows/ci.yml:1 (job: (workflow))
+  [HIGH] [serial-needs-build-blocks-core] .github/workflows/ci.yml:10 (job: backend)
+  [HIGH] [pip-without-uv-or-cache] .github/workflows/ci.yml:14 (job: backend)
+Greenlight Test Suite Audit (20.3ms) — 18 test files scanned (python: 1, js_ts: 17)
+Vitest `isolate: false` Partition Map (17 JS/TS test files):
+  - dom-shared   (isolate: false candidates): 14 files (82.4%) — no vi.mock/vi.doMock/vi.resetModules/jest.mock
+  - dom-isolated (keep isolate: true):        3 files (17.6%) — uses module mocks
+Findings: 2 (high: 1, medium: 1, info: 0)
+  [HIGH]   [fixed-sleep] tests/test_api.py:3 — Fixed sleep `time.sleep(...)` adds wall time and race flakiness.
+  [MEDIUM] [brittle-magic-count] tests/test_api.py:4 — Hardcoded count `len(tools) == 24` breaks on benign additions.
+```
+
+### Guardrail hook
+
+When installed as a Claude Code plugin, [`hooks/hooks.json`](hooks/hooks.json)
+registers a `PostToolUse` hook on `Edit|Write` backed by
+[`scripts/guardrail_hook.py`](scripts/guardrail_hook.py). It checks only newly
+added lines in test files; if an edit adds a fixed sleep or a test skip
+(`time.sleep(`, `waitForTimeout(`, `@pytest.mark.skip`, `test.skip(`, `it.skip(`,
+`t.Skip(`, `#[ignore]`), it returns a one-line Rule #2 reminder via
+`additionalContext`. It always exits `0`, never blocks edits, and stays silent
+on everything else.
 
 ### Skills
 
@@ -180,12 +213,13 @@ that match your repo, so the agent's context stays small.
 .claude-plugin/        plugin and marketplace manifests for Claude Code
 plugin.json            Antigravity manifest
 commands/              /greenlight:audit, /greenlight:ci, /greenlight:brittle
-scripts/               detect_stack.py, audit_ci.py
+hooks/                 auto-discovered PostToolUse anti-cheat guardrail hook
+scripts/               detect_stack.py, audit_ci.py, audit_tests.py, guardrail_hook.py
 skills/
   test-speed-audit/    SKILL.md, pitfalls, five stack playbooks
   ci-turbo/            SKILL.md, GitHub Actions patterns, runtimes and runners
   high-signal-tests/   SKILL.md, brittle-vs-invariant rubric, fast-by-design patterns
-tests/                 self-tests for the scripts and the skill files
+tests/                 self-tests for the scripts, hook and skill files
 .github/workflows/     CI for this repo, which runs in seconds
 ```
 

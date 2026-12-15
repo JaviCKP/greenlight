@@ -1,0 +1,16 @@
+{
+  "description": "Non-intrusive greenlight Rule #2 reminder when an edit adds fixed sleeps or skipped tests.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B \"${CLAUDE_PLUGIN_ROOT}/scripts/guardrail_hook.py\" 2>/dev/null || python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/guardrail_hook.py\""
+          }
+        ]
+      }
+    ]
+  }
+}

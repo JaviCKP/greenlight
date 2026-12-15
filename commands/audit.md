@@ -19,6 +19,7 @@ Audit the target repository (`$ARGUMENTS`, defaulting to `.`) and deliver **ONE 
    Run Greenlight's stdlib detectors against the target path (`${CLAUDE_PLUGIN_ROOT}` in Claude Code, or this plugin's root directory in Antigravity/Cursor/Codex/OpenCode):
    ```bash
    python "${CLAUDE_PLUGIN_ROOT}/scripts/detect_stack.py" "${ARGUMENTS:-.}"
+   python "${CLAUDE_PLUGIN_ROOT}/scripts/audit_tests.py" "${ARGUMENTS:-.}"
    python "${CLAUDE_PLUGIN_ROOT}/scripts/audit_ci.py" "${ARGUMENTS:-.}"
    ```
 2. **Load Only the Relevant Playbooks:**

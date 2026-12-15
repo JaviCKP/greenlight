@@ -15,7 +15,11 @@ Audit tests in the target scope (`$ARGUMENTS`, defaulting to `.`) to eliminate s
 
 ## Execution Protocol
 
-1. **Load the Rubric:**
+1. **Instant Telemetry & Rubric First:**
+   Run Greenlight's static test scanner against the target scope (`${CLAUDE_PLUGIN_ROOT}` in Claude Code, or this plugin's root directory in Antigravity/Cursor/Codex/OpenCode):
+   ```bash
+   python "${CLAUDE_PLUGIN_ROOT}/scripts/audit_tests.py" "${ARGUMENTS:-.}"
+   ```
    - Follow Mode B of [high-signal-tests/SKILL.md](../skills/high-signal-tests/SKILL.md).
    - Consult [brittle-vs-invariant.md](../skills/high-signal-tests/references/brittle-vs-invariant.md) and [fast-by-design-patterns.md](../skills/high-signal-tests/references/fast-by-design-patterns.md).
 2. **Scan Target Tests for Brittle Signals:**
