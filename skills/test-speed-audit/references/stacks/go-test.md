@@ -9,7 +9,7 @@ Load this reference only when the repository uses Go.
 - **Symptom:** CI scripts or Makefiles hardcode `go test -count=1 ./...` globally, forcing Go to re-execute every unchanged package on every run.
 - **Why it hurts:** Go natively caches successful package test results in `GOCACHE` keyed by source files, test files, environment variables read via `os.Getenv`, and files opened by tests. Hardcoding `-count=1` destroys incremental speedups and usually masks **polluted shared state**.
 - **Fix:**
-  1. Remove global `-count=1` from default CI and local `make test` targets; preserve `GOCACHE` via `actions/setup-go@v5` (`cache: true`).
+  1. Remove global `-count=1` from default CI and local `make test` targets; preserve `GOCACHE` via `actions/setup-go@v7` (`cache: true`).
   2. Fix shared-state tests with isolated temp dirs (`t.TempDir()`) and isolated DBs so test results are deterministic and cacheable.
   3. Reserve `-count=1` strictly for targeted flake reproduction (`go test -count=10 -race ./pkg/suspect`).
 
@@ -84,4 +84,4 @@ Load this reference only when the repository uses Go.
   golangci-lint run --new-from-merge-base=main
   # or: golangci-lint run --new-from-rev=${{ github.event.pull_request.base.sha }}
   ```
-- **Guardrail:** Ensure `actions/checkout@v4` uses `fetch-depth: 0` (or fetches the PR base commit) so git merge-base resolution succeeds; run full-repo `golangci-lint run` on `main` or nightly when upgrading linter versions.
+- **Guardrail:** Ensure `actions/checkout@v7` uses `fetch-depth: 0` (or fetches the PR base commit) so git merge-base resolution succeeds; run full-repo `golangci-lint run` on `main` or nightly when upgrading linter versions.

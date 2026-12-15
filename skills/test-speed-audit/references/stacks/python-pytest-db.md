@@ -90,5 +90,6 @@ Load this reference only when the repository uses Python / `pytest`. Covers veri
   - `--dist=worksteal` + LPT: best default for mixed suites with slow stragglers.
   - `--dist=loadscope`: best when heavy `scope="module"` / `scope="class"` fixtures dominate.
   - `--dist=loadgroup` + `@pytest.mark.xdist_group("web")`: isolates resource-bound or Playwright-vs-`anyio` tests onto dedicated workers.
-- **Tooling baseline:** Always pair Python CI with `uv sync --frozen` (5×–20× faster than `pip`/`poetry`) and `ruff check` (10×–50× faster than `flake8`/`black`/`isort`).
-- **Guardrail:** Immediately regenerate `.ci/durations.json` whenever any slow test file speeds up by >25% — stale LPT weights skew both local workers and `pytest-split` CI shards.
+- **Run only affected tests on PRs (`pytest-testmon`):** For large Python repos, add `pytest-testmon` (`pytest --testmon`, caching `.testmondata` keyed on branch with `main` fallback via `actions/cache@v6`) so feature PRs execute only tests whose coverage graph touched modified code — keeping the full suite on `main` and `merge_group`.
+- **Tooling baseline:** Always pair Python CI with `astral-sh/setup-uv@v10` + `uv sync --frozen` (5×–20× faster than `pip`/`poetry`) and `ruff check` (10×–50× faster than `flake8`/`black`/`isort`).
+- **Guardrail:** Regenerate `.ci/durations.json` automatically via `python scripts/ci_history.py --generate-durations` whenever any slow test file speeds up by >25% — stale LPT weights skew both local workers and `pytest-split` CI shards.

@@ -106,4 +106,5 @@ export default defineConfig({
 | **`oxlint` + `oxlint-tsgolint`** | `oxlint --type-aware` (includes built-in `vitest` plugin rules) | **10×–20×** vs ESLint + `typescript-eslint` | Keep a tiny ESLint pass only for unported custom plugins until migrated |
 | **`tsgo` (`@typescript/native-preview`)** | `tsgo -p tsconfig.json --noEmit` | **5×–10×** vs Node `tsc --noEmit` | Verify parity against `tsc --noEmit` on `main` while TypeScript 7 preview matures |
 | **Turborepo root tasks** | Register `//#build:types` & `//#lint` in `turbo.json` + `--affected` on PRs | Near-0s warm CI via remote cache | Declare explicit `outputs` (`dist/**`, `.next/**`) and `dependsOn: ["^build"]` |
-| **`pnpm` / `bun install`** | `pnpm install --frozen-lockfile` (with `actions/setup-node` `cache: 'pnpm'`) | **3×–10×** vs `npm ci` | Always freeze lockfiles in CI; never run unpinned installs |
+| **Affected-only PR runs** | `vitest run --changed=origin/main` / `turbo run test --affected` / `nx affected -t test` | **3×–20×** PR latency | Checkout with `fetch-depth: 0`; always run full suite on `main` & `merge_group` and when lockfiles/configs change |
+| **`pnpm` / `bun install`** | `pnpm install --frozen-lockfile` (with `actions/setup-node@v7` `cache: 'pnpm'`) | **3×–10×** vs `npm ci` | Always freeze lockfiles in CI; never run unpinned installs |

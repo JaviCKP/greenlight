@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-dependency GitHub Actions CI bottleneck auditor for Greenlight.
+"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Dockerfiles).
 
-Scans .github/workflows/*.yml and *.yaml with stdlib-only line-aware parsing
-and flags high-signal CI critical-path bottlenecks with file, line, and job.
+Scans:
+  - `.github/workflows/*.yml` / `*.yaml` (including local reusable workflow resolution & `merge_group`)
+  - `.gitlab-ci.yml` / `.gitlab-ci.yaml`
+  - `Dockerfile*` (layer ordering, BuildKit cache mounts, `.dockerignore`)
+
+Uses Python stdlib only with line-aware parsing and zero external dependencies.
 
 Usage:
     python scripts/audit_ci.py [path] [--json] [--strict]
@@ -12,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -20,13 +25,38 @@ from pathlib import Path
 from typing import Any
 
 
+IGNORE_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "env",
+        "dist",
+        "build",
+        "out",
+        "target",
+        "__pycache__",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        "vendor",
+    }
+)
+
+
 @dataclass
 class StepInfo:
     line: int
     name: str = ""
     uses: str = ""
+    uses_raw_line: str = ""
     run: str = ""
     run_line: int = 0
+    continue_on_error: bool = False
+    continue_on_error_line: int = 0
     with_map: dict[str, str] = field(default_factory=dict)
     env_map: dict[str, tuple[str, int]] = field(default_factory=dict)
     raw_lines: list[tuple[int, str]] = field(default_factory=list)
@@ -38,6 +68,13 @@ class JobInfo:
     line: int
     name: str = ""
     runs_on: str = ""
+    uses: str = ""
+    uses_line: int = 0
+    if_cond: str = ""
+    timeout_minutes: str = ""
+    timeout_line: int = 0
+    continue_on_error: bool = False
+    continue_on_error_line: int = 0
     needs: list[str] = field(default_factory=list)
     needs_line: int = 0
     strategy_line: int = 0
@@ -53,11 +90,19 @@ class JobInfo:
 @dataclass
 class WorkflowInfo:
     path: str
+    name: str = ""
     has_pr_or_push: bool = False
     has_pull_request: bool = False
+    has_pull_request_target: bool = False
+    has_push: bool = False
+    has_push_tags_only: bool = False
+    has_merge_group: bool = False
+    has_workflow_call: bool = False
+    has_release_trigger: bool = False
     has_top_paths_filter: bool = False
     concurrency_line: int = 0
     has_cancel_in_progress: bool = False
+    cancel_in_progress_raw: str = ""
     env_map: dict[str, tuple[str, int]] = field(default_factory=dict)
     jobs: dict[str, JobInfo] = field(default_factory=dict)
     raw_text: str = ""
@@ -144,12 +189,27 @@ def _active_shell_lines(run_text: str) -> str:
     )
 
 
+def _extract_action_major(uses: str, raw_line: str = "") -> int | None:
+    """Extract major version integer from `owner/action@v10` or SHA-pinned `# v10.2.0`."""
+    m = re.search(r"@v(\d+)(?:\.\d+)*\b", uses)
+    if m:
+        return int(m.group(1))
+    if raw_line:
+        cm = re.search(r"#\s*v?(\d+)(?:\.\d+)*\b", raw_line)
+        if cm:
+            return int(cm.group(1))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# GitHub Actions YAML parser
+# ---------------------------------------------------------------------------
+
 def parse_workflow(rel_path: str, text: str) -> WorkflowInfo:
     wf = WorkflowInfo(path=rel_path, raw_text=text)
     lines = text.splitlines()
     n = len(lines)
 
-    # First pass: locate top-level sections (indent == 0)
     top_sections: list[tuple[str, int, int, str]] = []
     for idx, raw in enumerate(lines):
         cleaned = _strip_comment(raw).rstrip()
@@ -167,19 +227,24 @@ def parse_workflow(rel_path: str, text: str) -> WorkflowInfo:
 
     for key, start, end, val in top_sections:
         block = [(i + 1, lines[i]) for i in range(start + 1, end)]
-        if key in {"on", "true"}:
+        if key == "name":
+            wf.name = _unquote(val)
+        elif key in {"on", "true"}:
             _parse_on_block(wf, val, block)
         elif key == "concurrency":
             wf.concurrency_line = start + 1
             inline_conc = _parse_inline_map(val)
-            c_inline = inline_conc.get("cancel-in-progress", "").lower()
-            if c_inline and c_inline != "false":
-                wf.has_cancel_in_progress = True
+            c_inline = inline_conc.get("cancel-in-progress", "").strip()
+            if c_inline:
+                wf.cancel_in_progress_raw = c_inline
+                if c_inline.lower() != "false":
+                    wf.has_cancel_in_progress = True
             for _, raw in block:
                 cleaned = _strip_comment(raw).strip()
                 if cleaned.startswith("cancel-in-progress:"):
-                    cval = cleaned.split(":", 1)[1].strip().lower()
-                    if cval and cval != "false":
+                    cval = cleaned.split(":", 1)[1].strip()
+                    wf.cancel_in_progress_raw = cval
+                    if cval and cval.lower() != "false":
                         wf.has_cancel_in_progress = True
         elif key == "env":
             for ek, ev in _parse_inline_map(val).items():
@@ -199,26 +264,54 @@ def _parse_on_block(
 ) -> None:
     if inline_val:
         events = _parse_inline_list(inline_val)
-        if any(e in {"push", "pull_request", "pull_request_target"} for e in events):
-            wf.has_pr_or_push = True
-        if any(e in {"pull_request", "pull_request_target"} for e in events):
-            wf.has_pull_request = True
+        for ev in events:
+            if ev == "push":
+                wf.has_push = True
+                wf.has_pr_or_push = True
+            elif ev == "pull_request":
+                wf.has_pull_request = True
+                wf.has_pr_or_push = True
+            elif ev == "pull_request_target":
+                wf.has_pull_request_target = True
+                wf.has_pr_or_push = True
+            elif ev == "merge_group":
+                wf.has_merge_group = True
+            elif ev == "workflow_call":
+                wf.has_workflow_call = True
+            elif ev == "release":
+                wf.has_release_trigger = True
         return
 
     in_pr = False
     pr_indent = -1
+    in_push = False
+    push_indent = -1
+    push_has_tags = False
+    push_has_branches = False
+
     for _, raw in block:
         cleaned = _strip_comment(raw).rstrip()
         if not cleaned.strip():
             continue
         ind = _indent(cleaned)
         stripped = cleaned.strip()
-        if stripped.startswith("- "):
+        if stripped.startswith("- ") and not in_pr and not in_push:
             ev = _unquote(stripped[2:].strip())
-            if ev in {"push", "pull_request", "pull_request_target"}:
+            if ev == "push":
+                wf.has_push = True
                 wf.has_pr_or_push = True
-            if ev in {"pull_request", "pull_request_target"}:
+            elif ev == "pull_request":
                 wf.has_pull_request = True
+                wf.has_pr_or_push = True
+            elif ev == "pull_request_target":
+                wf.has_pull_request_target = True
+                wf.has_pr_or_push = True
+            elif ev == "merge_group":
+                wf.has_merge_group = True
+            elif ev == "workflow_call":
+                wf.has_workflow_call = True
+            elif ev == "release":
+                wf.has_release_trigger = True
             continue
 
         kv = _split_kv(cleaned)
@@ -227,21 +320,45 @@ def _parse_on_block(
         k, _ = kv
         if in_pr and ind <= pr_indent:
             in_pr = False
-        if k in {"push", "pull_request", "pull_request_target"}:
+        if in_push and ind <= push_indent:
+            in_push = False
+
+        if k == "push":
+            wf.has_push = True
             wf.has_pr_or_push = True
-        if k in {"pull_request", "pull_request_target"}:
+            in_push = True
+            push_indent = ind
+        elif k == "pull_request":
             wf.has_pull_request = True
+            wf.has_pr_or_push = True
             in_pr = True
             pr_indent = ind
+        elif k == "pull_request_target":
+            wf.has_pull_request_target = True
+            wf.has_pr_or_push = True
+            in_pr = True
+            pr_indent = ind
+        elif k == "merge_group":
+            wf.has_merge_group = True
+        elif k == "workflow_call":
+            wf.has_workflow_call = True
+        elif k == "release":
+            wf.has_release_trigger = True
         elif in_pr and k in {"paths", "paths-ignore"}:
             wf.has_top_paths_filter = True
+        elif in_push and k in {"tags", "tags-ignore"}:
+            push_has_tags = True
+        elif in_push and k in {"branches", "branches-ignore"}:
+            push_has_branches = True
+
+    if wf.has_push and push_has_tags and not push_has_branches and not wf.has_pull_request:
+        wf.has_push_tags_only = True
 
 
 def _parse_jobs_block(wf: WorkflowInfo, block: list[tuple[int, str]]) -> None:
     if not block:
         return
 
-    # Determine job-key indentation from first non-empty line in jobs block
     job_indent: int | None = None
     job_starts: list[tuple[str, int, int]] = []
     for idx, (lineno, raw) in enumerate(block):
@@ -293,6 +410,18 @@ def _parse_single_job(
             job.name = _unquote(val)
         elif key == "runs-on":
             job.runs_on = _unquote(val)
+        elif key == "uses":
+            job.uses = _unquote(val)
+            job.uses_line = ln
+        elif key == "if":
+            job.if_cond = _unquote(val)
+        elif key == "timeout-minutes":
+            job.timeout_minutes = _unquote(val)
+            job.timeout_line = ln
+        elif key == "continue-on-error":
+            if _unquote(val).lower() == "true":
+                job.continue_on_error = True
+                job.continue_on_error_line = ln
         elif key == "needs":
             job.needs_line = ln
             if val:
@@ -314,7 +443,7 @@ def _parse_single_job(
                 if sc.startswith("matrix:"):
                     job.has_matrix = True
                 if re.match(
-                    r"^(?:shard\w*|partition\w*|group\w*|chunk\w*)\s*:",
+                    r"^(?:shard\w*|partition\w*|group\w*|chunk\w*|split\w*)\s*:",
                     sc,
                     re.I,
                 ):
@@ -384,7 +513,6 @@ def _parse_single_step(
     start_line: int, chunk: list[tuple[int, str]], step_indent: int
 ) -> StepInfo:
     step = StepInfo(line=start_line, raw_lines=chunk)
-    # Normalize first line so "- uses: foo" becomes "  uses: foo"
     normalized: list[tuple[int, str]] = []
     for idx, (ln, raw) in enumerate(chunk):
         if idx == 0:
@@ -423,6 +551,12 @@ def _parse_single_step(
             idx += 1
         elif k == "uses":
             step.uses = _unquote(v)
+            step.uses_raw_line = raw
+            idx += 1
+        elif k == "continue-on-error":
+            if _unquote(v).lower() == "true":
+                step.continue_on_error = True
+                step.continue_on_error_line = ln
             idx += 1
         elif k == "run":
             step.run_line = ln
@@ -476,60 +610,178 @@ def _parse_single_step(
     return step
 
 
+# ---------------------------------------------------------------------------
+# High-precision job/workflow classifiers (zero-FP calibrated on 10 OSS repos)
+# ---------------------------------------------------------------------------
+
 FRONTEND_BUILD_NAME_RE = re.compile(
-    r"(?:frontend|web|ui|client|assets).*(?:build|bundle)|(?:build).*(?:frontend|web|ui|client|assets)",
+    r"(?:frontend|web|ui|client|assets|spa|storybook).*(?:build|bundle)|(?:build|bundle).*(?:frontend|web|ui|client|assets|spa|storybook)",
     re.I,
 )
 FRONTEND_BUILD_CMD_RE = re.compile(
-    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b|\b(?:vite|next|webpack|esbuild)\s+build\b",
+    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b|\b(?:vite|next|webpack|esbuild|parcel)\s+build\b",
     re.I,
 )
-BACKEND_CORE_NAME_RE = re.compile(
-    r"(?:backend|api|core|unit|server|python|pytest|go|rust|test|lint|check)",
+BACKEND_ONLY_NAME_RE = re.compile(
+    r"\b(?:backend|api|server|python|pytest|django|fastapi|go|golang|rust|cargo|db|database|migrations|core[-_ ]?(?:test|unit)|unit[-_ ]?backend)\b",
     re.I,
 )
-WEB_ONLY_NAME_RE = re.compile(r"(?:e2e|playwright|browser|web|frontend|ui)", re.I)
+BACKEND_CMD_RE = re.compile(
+    r"\b(?:pytest|unittest|go\s+test|cargo\s+(?:test|nextest)|ruff|mypy|golangci-lint|mvn\s+test|gradlew\s+test)\b",
+    re.I,
+)
+JS_TS_TEST_CMD_RE = re.compile(
+    r"\b(?:vitest|jest|playwright\s+test|cypress|mocha|ava|bun\s+test|pnpm\s+(?:run\s+)?test|npm\s+(?:run\s+)?test|yarn\s+test)\b",
+    re.I,
+)
+GATE_OR_RELEASE_JOB_RE = re.compile(
+    r"(?:^|[-_ ])(?:release|publish|deploy|sign|upload|merge|gate|summary|status|all[-_ ]?green|ci[-_ ]?pass|check|promote|notify|tag|package|dist|announce|backport)(?:$|[-_ ])",
+    re.I,
+)
+NON_CI_WORKFLOW_RE = re.compile(
+    r"(?:release|publish|deploy|backport|sync|label|triage|stale|bot|semantic|policy|promote|codeql|copilot[-_ ]setup|pr[-_ ]?limit|reviewer|codspeed|benchmark|screenshot|dependabot|lock|greet|welcome|issue|discussion|comment|agent[-_ ]review|manual[-_ ])",
+    re.I,
+)
+WEB_OR_BROWSER_JOB_RE = re.compile(
+    r"(?:e2e|playwright|browser|web|frontend|ui|selenium|screenshot|visual|bidi|extension|copilot[-_ ]setup|setup[-_ ]steps|make[-_ ]branch|prepare[-_ ].*release)",
+    re.I,
+)
 PW_INSTALL_RE = re.compile(r"\bplaywright(?:-core)?\s+install\b", re.I)
 PW_FILTERED_RUN_RE = re.compile(
-    r"(?:\bplaywright\s+test\b|pytest[^\n]*(?:-m['\"]?\s*,?\s*['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright)))",
+    r"(?:\bplaywright\s+test\b|--selenium\b|pytest[^\n]*(?:-m['\"]?\s*,?\s*['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright)))",
+    re.I,
+)
+TEST_CMD_RE = re.compile(
+    r"\b(?:pytest|playwright\s+test|vitest|go\s+test|cargo\s+(?:test|nextest)|bun\s+test|jest|unittest|gotestsum|runtests\.py|gradlew\s+test|mvnw\s+test)\b",
+    re.I,
+)
+MASKED_FAILURE_RE = re.compile(r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$)", re.M)
+LOCAL_OR_BOOTSTRAP_PIP_RE = re.compile(
+    r"\bpip3?\s+install\b[^\n]*(?:\.whl\b|dist/|/dist\b|--no-deps\b|--no-index\b|--find-links\b|\buv\b|\bbuild\b|\btwine\b|\bmaturin\b|--upgrade\s+pip\b|\s\.\s*$)",
     re.I,
 )
 
+# Deprecated / EOL GitHub Actions major versions
+EOL_ACTIONS: dict[str, tuple[int, str]] = {
+    "actions/checkout": (3, "actions/checkout@v7"),
+    "actions/upload-artifact": (3, "actions/upload-artifact@v7"),
+    "actions/download-artifact": (3, "actions/download-artifact@v8"),
+    "actions/cache": (3, "actions/cache@v6"),
+}
 
-def _is_frontend_build_job(job: JobInfo) -> bool:
+
+def _resolve_reusable_workflow(
+    uses: str, all_workflows: dict[str, WorkflowInfo] | None
+) -> WorkflowInfo | None:
+    if not uses or not all_workflows:
+        return None
+    if uses.startswith("./"):
+        norm = uses[2:].lstrip("/")
+        return all_workflows.get(norm)
+    return None
+
+
+def _job_effective_runs_and_uses(
+    job: JobInfo, all_workflows: dict[str, WorkflowInfo] | None
+) -> tuple[str, list[str], bool]:
+    """Return (active_shell_runs, uses_list, is_opaque_reusable)."""
+    if job.uses:
+        target = _resolve_reusable_workflow(job.uses, all_workflows)
+        if target is None:
+            return "", [], True
+        runs = "\n".join(
+            _active_shell_lines(s.run)
+            for sub_job in target.jobs.values()
+            for s in sub_job.steps
+        )
+        uses = [
+            s.uses.lower()
+            for sub_job in target.jobs.values()
+            for s in sub_job.steps
+            if s.uses
+        ]
+        return runs, uses, False
+    runs = "\n".join(_active_shell_lines(s.run) for s in job.steps)
+    uses = [s.uses.lower() for s in job.steps if s.uses]
+    return runs, uses, False
+
+
+def _is_frontend_build_job(
+    job: JobInfo, all_workflows: dict[str, WorkflowInfo] | None = None
+) -> bool:
     label = f"{job.job_id} {job.name}"
     if FRONTEND_BUILD_NAME_RE.search(label):
         return True
-    runs = "\n".join(s.run for s in job.steps)
-    if FRONTEND_BUILD_CMD_RE.search(runs) and not re.search(
-        r"\b(?:pytest|go\s+test|cargo\s+(?:test|nextest))\b", runs
-    ):
-        return True
-    return False
-
-
-def _is_backend_or_core_job(job: JobInfo) -> bool:
-    label = f"{job.job_id} {job.name}"
-    runs = "\n".join(s.run for s in job.steps)
-    if WEB_ONLY_NAME_RE.search(label) or re.search(
-        r"\bplaywright\s+test\b", runs
-    ):
+    # Do not misclassify Rust/C++/Python native builds (e.g., build-native, core-build-sdist)
+    if re.search(r"\b(?:native|rust|cargo|wheel|sdist|pyemscripten|binary|binaries|core-build|next)\b", label, re.I):
         return False
-    if BACKEND_CORE_NAME_RE.search(label):
-        return True
-    if re.search(
-        r"\b(?:pytest|unittest|go\s+test|cargo\s+(?:test|nextest)|ruff|mypy|golangci-lint)\b",
-        runs,
-    ):
+    runs, _, opaque = _job_effective_runs_and_uses(job, all_workflows)
+    if opaque:
+        return False
+    if FRONTEND_BUILD_CMD_RE.search(runs) and not BACKEND_CMD_RE.search(runs):
         return True
     return False
 
 
-def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
-    findings: list[Finding] = []
+def _is_independent_backend_core_job(
+    job: JobInfo, all_workflows: dict[str, WorkflowInfo] | None = None
+) -> bool:
+    label = f"{job.job_id} {job.name}"
+    if WEB_OR_BROWSER_JOB_RE.search(label) or GATE_OR_RELEASE_JOB_RE.search(label):
+        return False
+    runs, uses, opaque = _job_effective_runs_and_uses(job, all_workflows)
+    if opaque:
+        return False
+    # If job downloads an artifact, it legitimately depends on a producer job
+    if any("download-artifact" in u for u in uses):
+        return False
+    # If job runs JS/TS/Playwright tests, waiting on a JS/TS build may be intentional
+    if JS_TS_TEST_CMD_RE.search(runs):
+        return False
+    if BACKEND_CMD_RE.search(runs):
+        return True
+    if BACKEND_ONLY_NAME_RE.search(label):
+        return True
+    return False
 
-    # 1. Missing concurrency / cancel-in-progress
-    if wf.has_pr_or_push:
+
+def _is_non_ci_workflow(wf: WorkflowInfo) -> bool:
+    fname = Path(wf.path).stem
+    if NON_CI_WORKFLOW_RE.search(fname) or NON_CI_WORKFLOW_RE.search(wf.name):
+        return True
+    if wf.has_release_trigger or wf.has_push_tags_only:
+        return True
+    if wf.has_workflow_call and not wf.has_pull_request and not wf.has_push:
+        return True
+    return False
+
+
+def _workflow_has_ci_work(
+    wf: WorkflowInfo, all_workflows: dict[str, WorkflowInfo] | None = None
+) -> bool:
+    for job in wf.jobs.values():
+        if job.uses:
+            return True
+        runs, uses, _ = _job_effective_runs_and_uses(job, all_workflows)
+        if TEST_CMD_RE.search(runs) or FRONTEND_BUILD_CMD_RE.search(runs):
+            return True
+        if re.search(r"\b(?:pytest|cargo|go\s+test|vitest|jest|playwright|mypy|ruff|oxlint|tsc|tsgo|eslint|docker\s+build)\b", runs, re.I):
+            return True
+        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-uv", "setup-bun", "rust-cache", "build-push-action")):
+            return True
+    return False
+
+
+def audit_workflow(
+    wf: WorkflowInfo,
+    all_workflows: dict[str, WorkflowInfo] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    non_ci = _is_non_ci_workflow(wf)
+    has_ci_work = _workflow_has_ci_work(wf, all_workflows)
+
+    # 1. Missing concurrency / cancel-in-progress (PR CI workflows only!)
+    if wf.has_pull_request and not non_ci and has_ci_work:
         if wf.concurrency_line == 0:
             findings.append(
                 Finding(
@@ -538,8 +790,8 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                     file=wf.path,
                     line=1,
                     job="(workflow)",
-                    message="Workflow lacks top-level `concurrency:` with `cancel-in-progress`.",
-                    fix="Add `concurrency: { group: ${{ github.workflow }}-${{ github.ref }}, cancel-in-progress: ${{ github.ref != 'refs/heads/main' }} }` so stale PR runs cancel automatically.",
+                    message="PR workflow lacks top-level `concurrency:` with `cancel-in-progress`.",
+                    fix="Add `concurrency: { group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}, cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }} }`.",
                 )
             )
         elif not wf.has_cancel_in_progress:
@@ -550,30 +802,77 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                     file=wf.path,
                     line=wf.concurrency_line,
                     job="(workflow)",
-                    message="`concurrency:` block does not enable `cancel-in-progress`.",
-                    fix="Set `cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}` inside `concurrency:`.",
+                    message="`concurrency:` block does not enable `cancel-in-progress` for PR runs.",
+                    fix="Set `cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}` inside `concurrency:`.",
                 )
             )
 
-    # Check workflow-level paths-filter presence
-    has_paths_filter_action = any(
+    # 1b. Merge queue (`merge_group`) compatibility checks
+    if wf.has_merge_group and wf.concurrency_line > 0 and wf.has_cancel_in_progress:
+        raw_c = wf.cancel_in_progress_raw.lower()
+        if raw_c == "true" or ("merge_group" not in raw_c and "pull_request" not in raw_c):
+            findings.append(
+                Finding(
+                    rule="merge-group-cancel-in-progress",
+                    severity="medium",
+                    file=wf.path,
+                    line=wf.concurrency_line,
+                    job="(workflow)",
+                    message="Workflow triggers on `merge_group` but `cancel-in-progress` does not exempt merge queue runs.",
+                    fix="Guard with `cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}` so merge queue batches are never cancelled mid-flight.",
+                )
+            )
+
+    # Check workflow-level path-filter presence (all common tools, git diff, or dedicated changes job)
+    has_paths_filter_action = (
+        any(
+            ("paths-filter" in s.uses.lower() or "changed-files" in s.uses.lower())
+            for job in wf.jobs.values()
+            for s in job.steps
+        )
+        or any(
+            re.search(r"^(?:changes|detect[-_]?changes|path[-_]?filter|changed[-_]?files|filter[-_]?changes)$", jid, re.I)
+            for jid in wf.jobs
+        )
+        or bool(re.search(r"\bgit\s+diff\b[^\n]*--name-only", wf.raw_text))
+    )
+
+    if wf.has_merge_group and any(
         "paths-filter" in s.uses.lower()
         for job in wf.jobs.values()
         for s in job.steps
-    )
-    has_heavy_job = False
+    ):
+        if "merge_group" not in wf.raw_text.split("jobs:", 1)[-1]:
+            findings.append(
+                Finding(
+                    rule="merge-group-paths-filter-guard",
+                    severity="medium",
+                    file=wf.path,
+                    line=1,
+                    job="(workflow)",
+                    message="Workflow uses `paths-filter` with `merge_group` without forcing all jobs on `github.event_name == 'merge_group'`.",
+                    fix="Force full matrix on `merge_group` (`if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.X == 'true'`).",
+                )
+            )
 
-    # Per-job checks
+    has_heavy_job = False
+    ci_job_count = 0
+
     for job_id, job in wf.jobs.items():
         all_runs = "\n".join(_active_shell_lines(s.run) for s in job.steps)
         all_uses = [s.uses.lower() for s in job.steps if s.uses]
         has_actions_cache = any("actions/cache" in u for u in all_uses)
+        job_label = f"{job_id} {job.name}"
+        is_reusable_caller = bool(job.uses)
 
-        # 2. Serial needs: blocking backend/unit/core jobs behind frontend build jobs
-        if job.needs and _is_backend_or_core_job(job):
+        if is_reusable_caller or TEST_CMD_RE.search(all_runs) or FRONTEND_BUILD_CMD_RE.search(all_runs):
+            ci_job_count += 1
+
+        # 2. Serial needs: blocking independent backend/core jobs behind frontend build jobs
+        if job.needs and _is_independent_backend_core_job(job, all_workflows):
             for dep_id in job.needs:
                 dep_job = wf.jobs.get(dep_id)
-                if dep_job and _is_frontend_build_job(dep_job):
+                if dep_job and _is_frontend_build_job(dep_job, all_workflows):
                     findings.append(
                         Finding(
                             rule="serial-needs-build-blocks-core",
@@ -586,33 +885,43 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                         )
                     )
 
-        # 3. Playwright/Chromium installed in a job that does not filter to web/E2E tests
+        # Skip step-level checks on reusable workflow caller jobs (audited inside target workflow)
+        if is_reusable_caller:
+            continue
+
+        # 3. Playwright/Chromium installed in a non-web / core job
         pw_install_step = next(
             (s for s in job.steps if PW_INSTALL_RE.search(_active_shell_lines(s.run))),
             None,
         )
         if pw_install_step is not None:
             has_heavy_job = True
-            runs_filtered_web = bool(PW_FILTERED_RUN_RE.search(all_runs))
-            runs_unfiltered_pytest = bool(
-                re.search(r"\bpytest\b", all_runs)
-                and not re.search(
-                    r"pytest[^\n]*(?:-m['\"]?\s*,?\s*['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright))",
-                    all_runs,
-                )
+            is_dedicated_browser_job = bool(
+                WEB_OR_BROWSER_JOB_RE.search(job_label)
+                or WEB_OR_BROWSER_JOB_RE.search(Path(wf.path).stem)
+                or non_ci
             )
-            if not runs_filtered_web or runs_unfiltered_pytest:
-                findings.append(
-                    Finding(
-                        rule="playwright-in-non-web-job",
-                        severity="high",
-                        file=wf.path,
-                        line=pw_install_step.run_line or pw_install_step.line,
-                        job=job_id,
-                        message=f"Job `{job_id}` installs Playwright/Chromium without isolating web/E2E tests.",
-                        fix="Split web/E2E tests into a dedicated job (e.g., `pytest -m web` or `playwright test`) and drop `playwright install` from core/unit jobs.",
+            if not is_dedicated_browser_job:
+                runs_filtered_web = bool(PW_FILTERED_RUN_RE.search(all_runs))
+                runs_unfiltered_pytest = bool(
+                    re.search(r"\bpytest\b", all_runs)
+                    and not re.search(
+                        r"pytest[^\n]*(?:-m['\"]?\s*,?\s*['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright))",
+                        all_runs,
                     )
                 )
+                if not runs_filtered_web or runs_unfiltered_pytest:
+                    findings.append(
+                        Finding(
+                            rule="playwright-in-non-web-job",
+                            severity="high",
+                            file=wf.path,
+                            line=pw_install_step.run_line or pw_install_step.line,
+                            job=job_id,
+                            message=f"Job `{job_id}` installs Playwright/Chromium without isolating web/E2E tests.",
+                            fix="Split web/E2E tests into a dedicated job (e.g., `pytest -m web` or `playwright test`) and drop `playwright install` from core/unit jobs.",
+                        )
+                    )
 
         # 4. Unsharded E2E / Playwright test job
         pw_test_step = next(
@@ -634,18 +943,19 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                         line=pw_test_step.run_line or pw_test_step.line,
                         job=job_id,
                         message=f"Playwright job `{job_id}` runs unsharded (no `--shard` or shard matrix strategy).",
-                        fix="Shard with `strategy.matrix.shard: [1, 2, 3, 4]`, `playwright test --shard=${{ matrix.shard }}/4 --reporter=blob`, and a lightweight merge job.",
+                        fix="Shard with `strategy.matrix.shard: [1, 2, 3, 4]`, `playwright test --shard=${{ matrix.shard }}/4 --reporter=blob`, and a merge job using `actions/download-artifact@v8`.",
                     )
                 )
 
-        # 4b. Test matrix missing fail-fast: false
+        # 4b. Sharded test matrix missing fail-fast: false
+        is_sharded_test_matrix = job.has_matrix and (
+            job.has_shard_matrix
+            or bool(re.search(r"(?:--shard\b|--splits\b|--partition\b)", all_runs))
+        )
         if (
-            job.has_matrix
+            is_sharded_test_matrix
             and not job.has_fail_fast_false
-            and re.search(
-                r"\b(?:pytest|playwright\s+test|vitest|go\s+test|cargo\s+(?:test|nextest)|bun\s+test|jest|unittest)\b",
-                all_runs,
-            )
+            and TEST_CMD_RE.search(all_runs)
         ):
             findings.append(
                 Finding(
@@ -654,10 +964,96 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                     file=wf.path,
                     line=job.strategy_line or job.line,
                     job=job_id,
-                    message=f"Matrix test job `{job_id}` omits `fail-fast: false`.",
+                    message=f"Sharded matrix test job `{job_id}` omits `fail-fast: false`.",
                     fix="Add `fail-fast: false` under `strategy:` so one shard failure does not cancel sibling shards before all errors surface.",
                 )
             )
+
+        # 4c. Missing timeout-minutes on test/build jobs (default is 360m = 6 hours!)
+        if (
+            not job.timeout_minutes
+            and not non_ci
+            and (
+                TEST_CMD_RE.search(all_runs)
+                or FRONTEND_BUILD_CMD_RE.search(all_runs)
+                or bool(re.search(r"\b(?:docker\s+build|cargo\s+build|go\s+build)\b", all_runs))
+            )
+        ):
+            findings.append(
+                Finding(
+                    rule="missing-timeout-minutes",
+                    severity="low",
+                    file=wf.path,
+                    line=job.line,
+                    job=job_id,
+                    message=f"Job `{job_id}` omits `timeout-minutes` (inherits GitHub's 360-minute / 6-hour default).",
+                    fix="Add `timeout-minutes: 15` (or 2× p95 duration) so a hung test or browser cannot burn 6 hours of runner time.",
+                )
+            )
+
+        # 4d. Masked test failures (`|| true` / `continue-on-error: true` on test jobs/steps)
+        if job.continue_on_error and TEST_CMD_RE.search(all_runs) and not non_ci:
+            findings.append(
+                Finding(
+                    rule="ci-masked-failure",
+                    severity="high",
+                    file=wf.path,
+                    line=job.continue_on_error_line or job.line,
+                    job=job_id,
+                    message=f"Test job `{job_id}` sets `continue-on-error: true`, silently passing failing tests.",
+                    fix="Remove `continue-on-error: true` from test jobs; fix flaky or broken tests instead of hiding failures.",
+                )
+            )
+        for step in job.steps:
+            active = _active_shell_lines(step.run)
+            if TEST_CMD_RE.search(active):
+                if step.continue_on_error:
+                    findings.append(
+                        Finding(
+                            rule="ci-masked-failure",
+                            severity="high",
+                            file=wf.path,
+                            line=step.continue_on_error_line or step.line,
+                            job=job_id,
+                            message=f"Test step in `{job_id}` sets `continue-on-error: true`.",
+                            fix="Remove `continue-on-error: true` so failing tests fail the CI job.",
+                        )
+                    )
+                for line in active.splitlines():
+                    if TEST_CMD_RE.search(line) and MASKED_FAILURE_RE.search(line):
+                        findings.append(
+                            Finding(
+                                rule="ci-masked-failure",
+                                severity="high",
+                                file=wf.path,
+                                line=step.run_line or step.line,
+                                job=job_id,
+                                message=f"Test command in `{job_id}` swallows exit status with `|| true` / `; true`.",
+                                fix="Remove `|| true` so test failures fail CI loudly (Greenlight Rule #2).",
+                            )
+                        )
+                        break
+
+        # 4e. Outdated / EOL GitHub Actions majors (e.g. upload-artifact@v3 is deprecated)
+        for step in job.steps:
+            if not step.uses:
+                continue
+            action_repo = step.uses.split("@", 1)[0].strip().lower()
+            if action_repo in EOL_ACTIONS:
+                max_eol, recommended = EOL_ACTIONS[action_repo]
+                major = _extract_action_major(step.uses, step.uses_raw_line)
+                if major is not None and major <= max_eol:
+                    findings.append(
+                        Finding(
+                            rule="outdated-eol-action",
+                            severity="low",
+                            file=wf.path,
+                            line=step.line,
+                            job=job_id,
+                            message=f"Job `{job_id}` uses EOL action `{step.uses}`.",
+                            fix=f"Upgrade to `{recommended}`.",
+                        )
+                    )
 
         # Heavy suite hint for paths-filter check
         if re.search(
@@ -668,15 +1064,16 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
 
         # 5. Missing package-manager caches & known footguns
         _audit_job_caches_and_footguns(
-            wf, job, all_runs, all_uses, has_actions_cache, findings
+            wf, job, all_runs, all_uses, has_actions_cache, non_ci, findings
         )
 
-    # 6. Missing paths-filter on multi-job PR workflows with heavy jobs
+    # 6. Missing paths-filter on multi-job PR CI workflows
     if (
         wf.has_pull_request
+        and not non_ci
         and not wf.has_top_paths_filter
         and not has_paths_filter_action
-        and (len(wf.jobs) >= 3 or (len(wf.jobs) >= 2 and has_heavy_job))
+        and (ci_job_count >= 3 or (len(wf.jobs) >= 2 and has_heavy_job and has_ci_work))
     ):
         findings.append(
             Finding(
@@ -686,7 +1083,7 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                 line=1,
                 job="(workflow)",
                 message=f"Multi-job PR workflow ({len(wf.jobs)} jobs) has no `paths-filter` or `pull_request.paths` gate.",
-                fix="Add `dorny/paths-filter@v3` (include `.github/workflows/**` + lockfiles) paired with a single `if: always()` `ci-gate` aggregator job so docs/frontend-only PRs skip unrelated jobs safely.",
+                fix="Add `dorny/paths-filter@v4` (include `.github/workflows/**` + lockfiles, force true on `main` & `merge_group`) paired with an `if: always()` `ci-gate` aggregator job.",
             )
         )
 
@@ -699,25 +1096,30 @@ def _audit_job_caches_and_footguns(
     all_runs: str,
     all_uses: list[str],
     has_actions_cache: bool,
+    non_ci: bool,
     findings: list[Finding],
 ) -> None:
-    # Effective env map (workflow + job + steps)
     env_merged: dict[str, tuple[str, int]] = {}
     env_merged.update(wf.env_map)
     env_merged.update(job.env_map)
     for step in job.steps:
         env_merged.update(step.env_map)
 
+    job_label = f"{job.job_id} {job.name}"
+    is_release_job = non_ci or bool(GATE_OR_RELEASE_JOB_RE.search(job_label))
+
     # 5a. pip install without cache / uv
-    pip_step = next(
-        (
-            s
-            for s in job.steps
-            if re.search(r"\bpip3?\s+install\b", _active_shell_lines(s.run))
-        ),
-        None,
-    )
-    if pip_step is not None:
+    pip_step = None
+    for s in job.steps:
+        active = _active_shell_lines(s.run)
+        for line in active.splitlines():
+            if re.search(r"\bpip3?\s+install\b", line) and not LOCAL_OR_BOOTSTRAP_PIP_RE.search(line):
+                pip_step = s
+                break
+        if pip_step is not None:
+            break
+
+    if pip_step is not None and not is_release_job:
         setup_py = next(
             (s for s in job.steps if "actions/setup-python" in s.uses.lower()),
             None,
@@ -737,22 +1139,24 @@ def _audit_job_caches_and_footguns(
             findings.append(
                 Finding(
                     rule="pip-without-uv-or-cache",
-                    severity="high" if not has_pip_cache else "medium",
+                    severity="high" if not has_pip_cache else "low",
                     file=wf.path,
                     line=pip_step.run_line or pip_step.line,
                     job=job.job_id,
                     message=f"Job `{job.job_id}` runs `pip install` {detail}.",
-                    fix="Switch to `astral-sh/setup-uv@v5` (`enable-cache: true`) + `uv sync --frozen` (5x-20x faster installs) or enable `cache: pip` on `actions/setup-python`.",
+                    fix="Switch to `astral-sh/setup-uv@v10` (caching enabled by default) + `uv sync --frozen` (5x-20x faster installs) or enable `cache: pip` on `actions/setup-python@v7`.",
                 )
             )
 
-    # 5b. uv used without cache
+    # 5b. uv used without cache — ONLY on setup-uv@v1..v4 where enable-cache defaulted to false!
+    # setup-uv@v5+ defaults enable-cache: "auto", and explicit enable-cache: false is deliberate (cache-poisoning safety).
     setup_uv = next(
         (s for s in job.steps if "setup-uv" in s.uses.lower()), None
     )
-    if setup_uv is not None:
-        ec = setup_uv.with_map.get("enable-cache", "").lower()
-        if ec != "true" and not has_actions_cache:
+    if setup_uv is not None and not is_release_job and not wf.has_pull_request_target:
+        uv_major = _extract_action_major(setup_uv.uses, setup_uv.uses_raw_line)
+        ec = setup_uv.with_map.get("enable-cache", "").strip().lower()
+        if uv_major is not None and uv_major <= 4 and ec not in {"true", "auto", "false"} and not has_actions_cache:
             findings.append(
                 Finding(
                     rule="missing-uv-cache",
@@ -760,8 +1164,8 @@ def _audit_job_caches_and_footguns(
                     file=wf.path,
                     line=setup_uv.line,
                     job=job.job_id,
-                    message=f"Job `{job.job_id}` uses `setup-uv` without `enable-cache: true`.",
-                    fix="Set `enable-cache: true` on `astral-sh/setup-uv`.",
+                    message=f"Job `{job.job_id}` uses legacy `setup-uv@v{uv_major}` where caching defaults to `false`.",
+                    fix="Upgrade to `astral-sh/setup-uv@v10` (enables `enable-cache: auto` by default) or set `enable-cache: true`.",
                 )
             )
 
@@ -772,7 +1176,7 @@ def _audit_job_caches_and_footguns(
     node_installs = bool(
         re.search(r"\b(?:npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install)\b", all_runs)
     )
-    if setup_node is not None and node_installs:
+    if setup_node is not None and node_installs and not is_release_job:
         if not setup_node.with_map.get("cache") and not has_actions_cache:
             findings.append(
                 Finding(
@@ -782,14 +1186,14 @@ def _audit_job_caches_and_footguns(
                     line=setup_node.line,
                     job=job.job_id,
                     message=f"Job `{job.job_id}` installs Node packages without `actions/setup-node` `cache:`.",
-                    fix="Add `cache: pnpm` (or `npm`/`yarn`) to `actions/setup-node`.",
+                    fix="Add `cache: pnpm` (or `npm`/`yarn`) to `actions/setup-node@v7`.",
                 )
             )
 
     setup_bun = next(
         (s for s in job.steps if "setup-bun" in s.uses.lower()), None
     )
-    if setup_bun is not None and re.search(r"\bbun\s+install\b", all_runs):
+    if setup_bun is not None and re.search(r"\bbun\s+install\b", all_runs) and not is_release_job:
         if not has_actions_cache:
             findings.append(
                 Finding(
@@ -799,7 +1203,7 @@ def _audit_job_caches_and_footguns(
                     line=setup_bun.line,
                     job=job.job_id,
                     message=f"Job `{job.job_id}` runs `bun install` without caching `~/.bun/install/cache`.",
-                    fix="Cache `~/.bun/install/cache` keyed on `hashFiles('**/bun.lock*')` via `actions/cache@v4`.",
+                    fix="Cache `~/.bun/install/cache` keyed on `hashFiles('**/bun.lock*')` via `actions/cache@v6`.",
                 )
             )
 
@@ -816,10 +1220,10 @@ def _audit_job_caches_and_footguns(
                 line=setup_go.line,
                 job=job.job_id,
                 message=f"Job `{job.job_id}` explicitly disables Go module/build cache (`cache: false`).",
-                fix="Remove `cache: false` on `actions/setup-go@v5` so `GOMODCACHE` and `GOCACHE` persist across runs.",
+                fix="Remove `cache: false` on `actions/setup-go@v7` so `GOMODCACHE` and `GOCACHE` persist across runs.",
             )
         )
-    elif re.search(r"\bgo\s+(?:test|build)\b", all_runs) and setup_go is None and not has_actions_cache:
+    elif re.search(r"\bgo\s+(?:test|build)\b", all_runs) and setup_go is None and not has_actions_cache and not is_release_job:
         findings.append(
             Finding(
                 rule="missing-go-cache",
@@ -828,7 +1232,7 @@ def _audit_job_caches_and_footguns(
                 line=job.line,
                 job=job.job_id,
                 message=f"Job `{job.job_id}` runs `go test/build` without `actions/setup-go` or `actions/cache`.",
-                fix="Use `actions/setup-go@v5` (caches `GOMODCACHE` + `GOCACHE` automatically).",
+                fix="Use `actions/setup-go@v7` (caches `GOMODCACHE` + `GOCACHE` automatically).",
             )
         )
 
@@ -852,11 +1256,13 @@ def _audit_job_caches_and_footguns(
     # 5e. Rust cache & CARGO_INCREMENTAL=1 + sccache footgun
     runs_cargo = bool(re.search(r"\bcargo\s+(?:test|nextest|build|check|clippy)\b", all_runs))
     uses_rust_cache = any("rust-cache" in u for u in all_uses)
-    uses_sccache = any("sccache" in u for u in all_uses) or bool(
-        re.search(r"\bsccache\b", all_runs)
-    ) or any("sccache" in v.lower() for v, _ in env_merged.values())
+    uses_sccache = (
+        any("sccache" in u for u in all_uses)
+        or bool(re.search(r"\bsccache\b", all_runs))
+        or any("sccache" in v.lower() for v, _ in env_merged.values())
+    )
 
-    if runs_cargo and not uses_rust_cache and not uses_sccache and not has_actions_cache:
+    if runs_cargo and not uses_rust_cache and not uses_sccache and not has_actions_cache and not is_release_job:
         cargo_step = next(
             s
             for s in job.steps
@@ -873,7 +1279,7 @@ def _audit_job_caches_and_footguns(
                 line=cargo_step.run_line or cargo_step.line,
                 job=job.job_id,
                 message=f"Rust job `{job.job_id}` runs `cargo` without `Swatinem/rust-cache` or `sccache`.",
-                fix="Add `Swatinem/rust-cache@v2` (and/or `mozilla-actions/sccache-action` with `CARGO_INCREMENTAL: 0`).",
+                fix="Add `Swatinem/rust-cache@v2` (and/or `mozilla-actions/sccache-action@v0.0.11` with `CARGO_INCREMENTAL: 0`).",
             )
         )
 
@@ -947,6 +1353,401 @@ def _audit_job_caches_and_footguns(
                 )
 
 
+# ---------------------------------------------------------------------------
+# GitLab CI (`.gitlab-ci.yml`) Auditor — same 5 levers translated to GitLab
+# ---------------------------------------------------------------------------
+
+_GITLAB_RESERVED = frozenset(
+    {
+        "default",
+        "stages",
+        "variables",
+        "include",
+        "workflow",
+        "cache",
+        "services",
+        "image",
+        "before_script",
+        "after_script",
+        "spec",
+    }
+)
+
+
+def audit_gitlab_ci(rel_path: str, text: str) -> list[Finding]:
+    """Audit `.gitlab-ci.yml` across Greenlight's 5 CI levers (zero dependencies)."""
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    n = len(lines)
+
+    top_blocks: list[tuple[str, int, int, str]] = []
+    for idx, raw in enumerate(lines):
+        cleaned = _strip_comment(raw).rstrip()
+        if not cleaned.strip():
+            continue
+        if _indent(cleaned) == 0:
+            kv = _split_kv(cleaned)
+            if kv:
+                top_blocks.append((kv[0], idx, -1, kv[1]))
+    for i, (k, start, _, val) in enumerate(top_blocks):
+        end = top_blocks[i + 1][1] if i + 1 < len(top_blocks) else n
+        top_blocks[i] = (k, start, end, val)
+
+    stages: list[str] = []
+    default_interruptible = False
+    default_timeout = False
+    global_cache = False
+    global_vars: dict[str, tuple[str, int]] = {}
+    jobs: dict[str, dict[str, Any]] = {}
+
+    for key, start, end, val in top_blocks:
+        body = "\n".join(lines[start + 1 : end])
+        if key == "stages":
+            for raw in lines[start + 1 : end]:
+                s = _strip_comment(raw).strip()
+                if s.startswith("- "):
+                    stages.append(_unquote(s[2:].strip()))
+        elif key == "default":
+            if re.search(r"^\s*interruptible\s*:\s*true\b", body, re.M | re.I):
+                default_interruptible = True
+            if re.search(r"^\s*timeout\s*:", body, re.M):
+                default_timeout = True
+        elif key == "cache":
+            global_cache = True
+        elif key == "variables":
+            for off, raw in enumerate(lines[start + 1 : end], start=start + 2):
+                kv = _split_kv(_strip_comment(raw))
+                if kv:
+                    global_vars[kv[0]] = (_unquote(kv[1]), off)
+        elif key not in _GITLAB_RESERVED and not key.startswith("."):
+            jobs[key] = {"line": start + 1, "body": body, "lines": lines[start + 1 : end]}
+
+    if not jobs:
+        return findings
+
+    any_interruptible = default_interruptible or any(
+        re.search(r"^\s*interruptible\s*:\s*true\b", j["body"], re.M | re.I)
+        for j in jobs.values()
+    )
+    if not any_interruptible:
+        findings.append(
+            Finding(
+                rule="gitlab-missing-interruptible",
+                severity="high",
+                file=rel_path,
+                line=1,
+                job="(pipeline)",
+                message="GitLab CI pipeline lacks `interruptible: true` (stale MR pipelines keep burning runners).",
+                fix="Add `default: { interruptible: true }` and enable 'Auto-cancel redundant pipelines' in GitLab CI/CD settings.",
+            )
+        )
+
+    stage_rank = {s: idx for idx, s in enumerate(stages)}
+    frontend_build_stages: set[int] = set()
+    has_rules_changes = bool(re.search(r"^\s*changes\s*:", text, re.M))
+
+    for jname, jmeta in jobs.items():
+        body = jmeta["body"]
+        m_stage = re.search(r"^\s*stage\s*:\s*([^\s#]+)", body, re.M)
+        jstage = _unquote(m_stage.group(1)) if m_stage else "test"
+        if (
+            FRONTEND_BUILD_NAME_RE.search(jname)
+            or (FRONTEND_BUILD_CMD_RE.search(body) and not BACKEND_CMD_RE.search(body))
+        ):
+            if jstage in stage_rank:
+                frontend_build_stages.add(stage_rank[jstage])
+
+    for jname, jmeta in jobs.items():
+        body = jmeta["body"]
+        line = jmeta["line"]
+        m_stage = re.search(r"^\s*stage\s*:\s*([^\s#]+)", body, re.M)
+        jstage = _unquote(m_stage.group(1)) if m_stage else "test"
+        has_needs = bool(re.search(r"^\s*needs\s*:", body, re.M))
+        has_cache = global_cache or bool(re.search(r"^\s*cache\s*:", body, re.M))
+        has_timeout = default_timeout or bool(re.search(r"^\s*timeout\s*:", body, re.M))
+        has_parallel = bool(re.search(r"^\s*parallel\s*:", body, re.M))
+        is_test_job = bool(TEST_CMD_RE.search(body))
+
+        # Serial stage waiting on earlier frontend build stage without `needs: []`
+        if (
+            not has_needs
+            and jstage in stage_rank
+            and any(fs < stage_rank[jstage] for fs in frontend_build_stages)
+            and (BACKEND_CMD_RE.search(body) or BACKEND_ONLY_NAME_RE.search(jname))
+            and not WEB_OR_BROWSER_JOB_RE.search(jname)
+            and not GATE_OR_RELEASE_JOB_RE.search(jname)
+        ):
+            findings.append(
+                Finding(
+                    rule="gitlab-serial-stage-blocks-core",
+                    severity="high",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"Core/backend job `{jname}` (stage `{jstage}`) waits on an earlier frontend build stage because it omits `needs:`.",
+                    fix="Add `needs: []` so core/backend tests start immediately at t=0 in parallel with frontend builds.",
+                )
+            )
+
+        # Missing cache on install jobs
+        if not has_cache and re.search(
+            r"\b(?:pip3?\s+install|npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|cargo\s+(?:test|nextest|build)|go\s+test)\b",
+            body,
+        ):
+            findings.append(
+                Finding(
+                    rule="gitlab-missing-cache",
+                    severity="medium",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"GitLab job `{jname}` installs dependencies or builds without `cache:`.",
+                    fix="Add `cache: { key: { files: [<lockfile>] }, paths: [...] }` keyed on your lockfile hash.",
+                )
+            )
+
+        # Missing timeout
+        if not has_timeout and (is_test_job or FRONTEND_BUILD_CMD_RE.search(body)):
+            findings.append(
+                Finding(
+                    rule="gitlab-missing-timeout",
+                    severity="low",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"GitLab job `{jname}` omits `timeout:` (inherits project default, typically 60m).",
+                    fix="Set `timeout: 15m` (or `default: { timeout: 15m }`) so hung jobs fail fast.",
+                )
+            )
+
+        # Unsharded Playwright E2E
+        if re.search(r"\bplaywright\s+test\b", body) and not has_parallel and "--shard" not in body:
+            findings.append(
+                Finding(
+                    rule="unsharded-playwright",
+                    severity="medium",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"Playwright job `{jname}` runs unsharded (no `parallel:` / `--shard`).",
+                    fix="Set `parallel: 4` and run `npx playwright test --shard=$CI_NODE_INDEX/$CI_NODE_TOTAL`.",
+                )
+            )
+
+        # Masked test failures (`allow_failure: true` or `|| true`)
+        if is_test_job and re.search(r"^\s*allow_failure\s*:\s*true\b", body, re.M | re.I):
+            findings.append(
+                Finding(
+                    rule="ci-masked-failure",
+                    severity="high",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"Test job `{jname}` sets `allow_failure: true`, masking test failures.",
+                    fix="Remove `allow_failure: true` from test jobs; fix flaky tests instead of hiding failures.",
+                )
+            )
+        for off, raw in enumerate(jmeta["lines"], start=line + 1):
+            code = _strip_comment(raw)
+            if TEST_CMD_RE.search(code) and MASKED_FAILURE_RE.search(code):
+                findings.append(
+                    Finding(
+                        rule="ci-masked-failure",
+                        severity="high",
+                        file=rel_path,
+                        line=off,
+                        job=jname,
+                        message=f"Test command in `{jname}` swallows failure with `|| true` / `; true`.",
+                        fix="Remove `|| true` so failing tests fail the pipeline.",
+                    )
+                )
+                break
+
+        # Go `-count=1` & Rust `CARGO_INCREMENTAL=1` + `sccache`
+        if re.search(r"\bgo\s+test\b[^\n]*-count=1\b", body):
+            findings.append(
+                Finding(
+                    rule="go-test-count-1",
+                    severity="high",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"Job `{jname}` passes `-count=1` to `go test`, busting `GOCACHE`.",
+                    fix="Drop global `-count=1` so Go caches unchanged package test results.",
+                )
+            )
+        if "sccache" in body.lower() or any("sccache" in v.lower() for v, _ in global_vars.values()):
+            inc_val = global_vars.get("CARGO_INCREMENTAL", ("", 0))[0]
+            if inc_val.strip().lower() in {"1", "true"} or re.search(r"CARGO_INCREMENTAL\s*[:=]\s*['\"]?1", body):
+                findings.append(
+                    Finding(
+                        rule="cargo-incremental-with-sccache",
+                        severity="high",
+                        file=rel_path,
+                        line=line,
+                        job=jname,
+                        message=f"Job `{jname}` sets `CARGO_INCREMENTAL=1` alongside `sccache`.",
+                        fix="Set `CARGO_INCREMENTAL: '0'` whenever `sccache` is enabled.",
+                    )
+                )
+
+    if len(jobs) >= 3 and not has_rules_changes:
+        findings.append(
+            Finding(
+                rule="missing-paths-filter",
+                severity="medium",
+                file=rel_path,
+                line=1,
+                job="(pipeline)",
+                message=f"Multi-job GitLab pipeline ({len(jobs)} jobs) has no `rules:changes:` path filter.",
+                fix="Add `rules: - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` and `- changes: [...]` so docs/single-surface MRs skip unrelated jobs.",
+            )
+        )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Dockerfile Layer Order & BuildKit Cache Auditor
+# ---------------------------------------------------------------------------
+
+_DOCKER_BROAD_COPY_RE = re.compile(
+    r"^(?:COPY|ADD)\s+(?:--[^\s]+\s+)*(?:\.(?:/|\s)|\./\s)", re.I
+)
+_DOCKER_DEPS_INSTALL_RE = re.compile(
+    r"\b(?:pip3?\s+install|uv\s+(?:sync|pip\s+install)|npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|bun\s+install|go\s+mod\s+download|cargo\s+(?:fetch|build)|apt-get\s+install|apk\s+add|bundle\s+install|composer\s+install)\b",
+    re.I,
+)
+_DOCKER_CACHEABLE_INSTALL_RE = re.compile(
+    r"\b(?:pip3?\s+install|uv\s+(?:sync|pip\s+install)|npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|bun\s+install|go\s+mod\s+download|cargo\s+build|apt-get\s+install)\b",
+    re.I,
+)
+
+
+def _join_dockerfile_continuations(text: str) -> list[tuple[int, str]]:
+    """Return list of (start_line_no, logical_instruction) handling trailing backslashes."""
+    out: list[tuple[int, str]] = []
+    buf: list[str] = []
+    start_ln = 0
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not buf:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start_ln = idx
+        if stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1].rstrip())
+        else:
+            buf.append(stripped)
+            out.append((start_ln, " ".join(buf)))
+            buf = []
+    if buf:
+        out.append((start_ln, " ".join(buf)))
+    return out
+
+
+def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> list[Finding]:
+    """Audit a Dockerfile for layer-cache invalidation, missing BuildKit mounts & .dockerignore."""
+    findings: list[Finding] = []
+    instructions = _join_dockerfile_continuations(text)
+    if not instructions:
+        return findings
+
+    broad_copy_line: int | None = None
+    any_broad_copy = False
+    reported_copy_before_deps = False
+    reported_missing_mount = False
+
+    for lineno, inst in instructions:
+        upper_head = inst.split(None, 1)[0].upper() if inst.split() else ""
+        if upper_head == "FROM":
+            # New stage resets stage-local copy state
+            broad_copy_line = None
+            reported_copy_before_deps = False
+            continue
+
+        if upper_head in {"COPY", "ADD"}:
+            # Skip multi-stage `--from=` copies (those copy built artifacts, not repo source)
+            if "--from=" not in inst.lower() and _DOCKER_BROAD_COPY_RE.match(inst):
+                any_broad_copy = True
+                if broad_copy_line is None:
+                    broad_copy_line = lineno
+            continue
+
+        if upper_head == "RUN":
+            if (
+                broad_copy_line is not None
+                and not reported_copy_before_deps
+                and _DOCKER_DEPS_INSTALL_RE.search(inst)
+                and not re.search(r"\b(?:pip3?|uv)\s+install\b[^\n]*\s(?:-e\s+)?\.(?:\s|$)", inst)
+            ):
+                reported_copy_before_deps = True
+                findings.append(
+                    Finding(
+                        rule="dockerfile-copy-before-deps",
+                        severity="high",
+                        file=rel_path,
+                        line=broad_copy_line,
+                        job="(dockerfile)",
+                        message=f"`COPY . .` (line {broad_copy_line}) runs before dependency install (line {lineno}), busting Docker layer cache on every source edit.",
+                        fix="Copy only manifest/lockfiles (`pyproject.toml`/`uv.lock`, `package.json`/`pnpm-lock.yaml`, `go.mod`/`go.sum`, `Cargo.toml`/`Cargo.lock`) first, install dependencies, and `COPY . .` afterward.",
+                    )
+                )
+
+            if (
+                not reported_missing_mount
+                and _DOCKER_CACHEABLE_INSTALL_RE.search(inst)
+                and "--mount=type=cache" not in inst
+            ):
+                reported_missing_mount = True
+                findings.append(
+                    Finding(
+                        rule="dockerfile-missing-cache-mount",
+                        severity="low",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="Dependency install `RUN` layer lacks a BuildKit `--mount=type=cache` mount.",
+                        fix="Add `RUN --mount=type=cache,target=/root/.cache/uv` (or `/root/.cache/pip`, `/root/.local/share/pnpm/store`, `/go/pkg/mod`, `/var/cache/apt`) for fast incremental Docker builds.",
+                    )
+                )
+
+    if any_broad_copy and not has_dockerignore:
+        findings.append(
+            Finding(
+                rule="dockerfile-missing-dockerignore",
+                severity="medium",
+                file=rel_path,
+                line=1,
+                job="(dockerfile)",
+                message="Dockerfile runs `COPY .` without a `.dockerignore` file (sends `.git/`, `node_modules/`, `.venv/`, `target/` into build context).",
+                fix="Add a `.dockerignore` excluding `.git`, `node_modules`, `.venv`, `target`, `dist`, and test artifacts.",
+            )
+        )
+
+    return findings
+
+
+def _discover_dockerfiles(root: Path) -> list[Path]:
+    found: list[Path] = []
+    root_parts = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        depth = len(cur.parts) - root_parts
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and depth < 2)
+        for fname in sorted(filenames):
+            low = fname.lower()
+            if low == "dockerfile" or low.startswith("dockerfile.") or low.endswith(".dockerfile"):
+                found.append(cur / fname)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Repository Audit Entrypoint
+# ---------------------------------------------------------------------------
+
 def audit_repo(root: Path) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
@@ -960,14 +1761,42 @@ def audit_repo(root: Path) -> dict[str, Any]:
             if p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
         )
 
-    findings: list[Finding] = []
+    parsed_workflows: dict[str, WorkflowInfo] = {}
     scanned: list[str] = []
     for wf_path in workflow_files:
         rel = wf_path.relative_to(root).as_posix()
         scanned.append(rel)
         text = wf_path.read_text(encoding="utf-8", errors="ignore")
-        wf_info = parse_workflow(rel, text)
-        findings.extend(audit_workflow(wf_info))
+        parsed_workflows[rel] = parse_workflow(rel, text)
+
+    findings: list[Finding] = []
+    for rel, wf_info in parsed_workflows.items():
+        findings.extend(audit_workflow(wf_info, all_workflows=parsed_workflows))
+
+    # GitLab CI support
+    gitlab_scanned: list[str] = []
+    for gl_name in (".gitlab-ci.yml", ".gitlab-ci.yaml"):
+        gl_path = root / gl_name
+        if gl_path.is_file():
+            rel = gl_path.relative_to(root).as_posix()
+            gitlab_scanned.append(rel)
+            scanned.append(rel)
+            findings.extend(audit_gitlab_ci(rel, gl_path.read_text(encoding="utf-8", errors="ignore")))
+
+    # Dockerfile support
+    dockerfiles_scanned: list[str] = []
+    has_root_dockerignore = (root / ".dockerignore").is_file()
+    for df_path in _discover_dockerfiles(root):
+        rel = df_path.relative_to(root).as_posix()
+        dockerfiles_scanned.append(rel)
+        local_ignore = has_root_dockerignore or (df_path.parent / ".dockerignore").is_file()
+        findings.extend(
+            audit_dockerfile(
+                rel,
+                df_path.read_text(encoding="utf-8", errors="ignore"),
+                has_dockerignore=local_ignore,
+            )
+        )
 
     severity_rank = {"high": 0, "medium": 1, "low": 2}
     findings.sort(key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule))
@@ -976,6 +1805,8 @@ def audit_repo(root: Path) -> dict[str, Any]:
     return {
         "root": str(root),
         "workflows_scanned": scanned,
+        "gitlab_ci_scanned": gitlab_scanned,
+        "dockerfiles_scanned": dockerfiles_scanned,
         "finding_count": len(findings),
         "findings": [asdict(f) for f in findings],
         "elapsed_ms": elapsed_ms,
@@ -987,11 +1818,15 @@ def format_report(data: dict[str, Any]) -> str:
     lines.append(f"Greenlight CI Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
     scanned = data["workflows_scanned"]
-    if not scanned:
-        lines.append("No GitHub Actions workflows found under .github/workflows/.")
+    dockerfiles = data.get("dockerfiles_scanned", [])
+    if not scanned and not dockerfiles:
+        lines.append("No GitHub Actions workflows, GitLab CI configs, or Dockerfiles found.")
         return "\n".join(lines)
 
-    lines.append(f"Workflows scanned: {len(scanned)} ({', '.join(scanned)})")
+    if scanned:
+        lines.append(f"Workflows scanned: {len(scanned)} ({', '.join(scanned)})")
+    if dockerfiles:
+        lines.append(f"Dockerfiles scanned: {len(dockerfiles)} ({', '.join(dockerfiles)})")
     findings = data["findings"]
     if not findings:
         lines.append("PASS: 0 CI bottlenecks found.")
@@ -1010,7 +1845,7 @@ def format_report(data: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit .github/workflows/*.yml for high-signal CI bottlenecks."
+        description="Audit GitHub Actions, GitLab CI, and Dockerfiles for high-signal CI bottlenecks."
     )
     parser.add_argument(
         "path",

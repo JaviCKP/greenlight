@@ -4,18 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}
 
 jobs:
   validate:
     name: Self-tests & CI dogfooding
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -29,3 +31,5 @@ jobs:
         run: python -B scripts/audit_ci.py . --strict
       - name: Dogfood static test-suite audit on this repo
         run: python -B scripts/audit_tests.py . --strict
+      - name: Dogfood Rule #2 integrity gate against HEAD
+        run: python -B scripts/verify_integrity.py verify . --base HEAD

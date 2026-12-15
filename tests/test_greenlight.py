@@ -18,9 +18,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import audit_ci  # noqa: E402
 import audit_tests  # noqa: E402
+import ci_history  # noqa: E402
 import detect_stack  # noqa: E402
 import greenlight  # noqa: E402
 import guardrail_hook  # noqa: E402
+import verify_integrity  # noqa: E402
 
 EXPECTED_REPO_URL = "https://github.com/JaviCKP/greenlight"
 
@@ -126,7 +128,7 @@ class ManifestAndContentTests(unittest.TestCase):
         self.assertIsInstance(post_hooks, list)
         self.assertGreaterEqual(len(post_hooks), 1)
         matcher_entry = post_hooks[0]
-        self.assertEqual(matcher_entry.get("matcher"), "Edit|Write")
+        self.assertEqual(matcher_entry.get("matcher"), "Edit|MultiEdit|Write")
         cmd_hooks = matcher_entry.get("hooks", [])
         self.assertGreaterEqual(len(cmd_hooks), 1)
         self.assertEqual(cmd_hooks[0].get("type"), "command")
@@ -549,30 +551,32 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
         id: filter
 
   core:
     needs: [changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with: { enable-cache: true }
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
       - run: uv sync --frozen && uv run pytest -m "not web"
 
   e2e:
     needs: [changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -581,10 +585,10 @@ jobs:
   web-pytest-sharded:
     needs: [changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with: { enable-cache: true }
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
       - run: uv run playwright install chromium
       - run: |
           uv run python -c '
@@ -1098,13 +1102,655 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertIn("Vitest:", report)
             self.assertIn("CI Findings", report)
             self.assertIn("Test Findings", report)
-            self.assertIn("Next - Baseline Profilers:", report)
+            self.assertIn("Next - Baseline & Affected-Only Commands:", report)
 
     def test_missing_path_returns_exit_2(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):
             rc = greenlight.main(["/nonexistent_greenlight_cli_xyz"])
         self.assertEqual(rc, 2)
+
+
+class V200AuditCiAndFalsePositiveTests(unittest.TestCase):
+    def test_false_positive_fixes_django_uv_reusable_and_os_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+
+            # 1. Django-style dedicated Playwright jobs + setup-uv@v10 (auto-cached) + explicit enable-cache: false
+            (wf_dir / "playwright.yml").write_text(
+                """\
+name: Playwright
+on:
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  playwright-sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run playwright install chromium
+      - run: ./tests/runtests.py --selenium=chrome
+  playwright-postgresql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - run: uv run playwright install chromium
+      - run: ./tests/runtests.py --selenium=chrome
+""",
+                encoding="utf-8",
+            )
+
+            # 2. Local reusable workflow (Next.js-style build-next -> reusable JS test job)
+            (wf_dir / "reusable_js.yml").write_text(
+                """\
+name: Reusable JS Test
+on:
+  workflow_call:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: pnpm test
+""",
+                encoding="utf-8",
+            )
+            (wf_dir / "nextjs_like.yml").write_text(
+                """\
+name: Monorepo CI
+on:
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "detect changes"
+  build-next:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "22", cache: pnpm }
+      - run: pnpm install --frozen-lockfile && pnpm run build
+  test-integration:
+    needs: [build-next]
+    uses: ./.github/workflows/reusable_js.yml
+  os-compat-matrix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+""",
+                encoding="utf-8",
+            )
+
+            # 3. Legacy setup-uv@v4 without enable-cache SHOULD still fire
+            (wf_dir / "legacy_uv.yml").write_text(
+                """\
+name: Legacy UV
+on: [pull_request]
+concurrency:
+  group: legacy-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v4
+      - run: uv run pytest
+""",
+                encoding="utf-8",
+            )
+
+            data = audit_ci.audit_repo(root)
+            rules_by_file = {(f["file"], f["rule"]) for f in data["findings"]}
+            self.assertNotIn((".github/workflows/playwright.yml", "playwright-in-non-web-job"), rules_by_file)
+            self.assertNotIn((".github/workflows/playwright.yml", "missing-uv-cache"), rules_by_file)
+            self.assertNotIn((".github/workflows/nextjs_like.yml", "serial-needs-build-blocks-core"), rules_by_file)
+            self.assertNotIn((".github/workflows/nextjs_like.yml", "matrix-missing-fail-fast-false"), rules_by_file)
+            self.assertNotIn((".github/workflows/nextjs_like.yml", "missing-paths-filter"), rules_by_file)
+            self.assertIn((".github/workflows/legacy_uv.yml", "missing-uv-cache"), rules_by_file)
+
+    def test_merge_group_timeout_masked_failure_eol_dockerfile_and_gitlab(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+
+            (wf_dir / "ci.yml").write_text(
+                """\
+name: CI
+on:
+  pull_request:
+  merge_group:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: dorny/paths-filter@v4
+  test:
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pytest || true
+      - uses: actions/upload-artifact@v3
+""",
+                encoding="utf-8",
+            )
+
+            # Bad Dockerfile (COPY . . before pip install, no cache mount, no .dockerignore)
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12-slim\nWORKDIR /app\nCOPY . .\nRUN pip install -r requirements.txt\n",
+                encoding="utf-8",
+            )
+
+            # Bad GitLab CI
+            (root / ".gitlab-ci.yml").write_text(
+                """\
+stages:
+  - build
+  - test
+
+frontend-build:
+  stage: build
+  script:
+    - pnpm install && pnpm run build
+
+backend-tests:
+  stage: test
+  allow_failure: true
+  script:
+    - pytest || true
+
+e2e:
+  stage: test
+  script:
+    - npx playwright test
+""",
+                encoding="utf-8",
+            )
+
+            data = audit_ci.audit_repo(root)
+            rules = {f["rule"] for f in data["findings"]}
+            expected = {
+                "merge-group-cancel-in-progress",
+                "merge-group-paths-filter-guard",
+                "missing-timeout-minutes",
+                "ci-masked-failure",
+                "outdated-eol-action",
+                "dockerfile-copy-before-deps",
+                "dockerfile-missing-cache-mount",
+                "dockerfile-missing-dockerignore",
+                "gitlab-missing-interruptible",
+                "gitlab-serial-stage-blocks-core",
+                "gitlab-missing-cache",
+                "gitlab-missing-timeout",
+                "unsharded-playwright",
+            }
+            self.assertTrue(
+                expected.issubset(rules),
+                f"Missing v2.0 rules: {expected - rules}",
+            )
+
+            # Also verify clean Dockerfile + .dockerignore produces 0 Dockerfile findings
+            (root / ".dockerignore").write_text(".git\nnode_modules\n.venv\n", encoding="utf-8")
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12-slim\nWORKDIR /app\nCOPY pyproject.toml uv.lock ./\n"
+                "RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen\nCOPY . .\n",
+                encoding="utf-8",
+            )
+            data_clean_df = audit_ci.audit_repo(root)
+            df_findings = [f for f in data_clean_df["findings"] if f["file"] == "Dockerfile"]
+            self.assertEqual(df_findings, [])
+
+            # Verify detect_stack sees GitLab CI, Dockerfile, and affected_pr commands
+            (root / "pyproject.toml").write_text('[project]\ndependencies = ["pytest"]\n', encoding="utf-8")
+            (root / "turbo.json").write_text('{"tasks": {}}\n', encoding="utf-8")
+            stack_data = detect_stack.detect_repo(root)
+            self.assertIn(".gitlab-ci.yml", stack_data["gitlab_ci"])
+            self.assertIn("Dockerfile", stack_data["dockerfiles"])
+            self.assertIn(
+                "skills/ci-turbo/references/gitlab-ci-patterns.md",
+                stack_data["references_to_load"],
+            )
+            self.assertIn("--testmon", stack_data["baseline_commands"]["python"]["affected_pr"])
+            self.assertIn("turbo run test --affected", stack_data["baseline_commands"]["typescript-js"]["affected_pr"])
+
+
+class CiHistoryTests(unittest.TestCase):
+    def _sample_snapshot(self) -> dict[str, object]:
+        return {
+            "repo": "acme/demo",
+            "workflow": "ci.yml",
+            "runs": [
+                {
+                    "id": 101,
+                    "name": "CI",
+                    "head_sha": "aaa111",
+                    "run_attempt": 1,
+                    "conclusion": "failure",
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "run_started_at": "2026-12-01T10:00:30Z",
+                    "updated_at": "2026-12-01T10:12:30Z",
+                },
+                {
+                    "id": 102,
+                    "name": "CI",
+                    "head_sha": "aaa111",
+                    "run_attempt": 2,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:15:00Z",
+                    "run_started_at": "2026-12-01T10:15:20Z",
+                    "updated_at": "2026-12-01T10:25:20Z",
+                },
+                {
+                    "id": 103,
+                    "name": "CI",
+                    "head_sha": "bbb222",
+                    "run_attempt": 1,
+                    "conclusion": "cancelled",
+                    "created_at": "2026-12-01T11:00:00Z",
+                    "run_started_at": "2026-12-01T11:00:10Z",
+                    "updated_at": "2026-12-01T11:04:10Z",
+                },
+            ],
+            "jobs_by_run": {
+                "101": [
+                    {
+                        "name": "backend",
+                        "conclusion": "failure",
+                        "created_at": "2026-12-01T10:00:30Z",
+                        "started_at": "2026-12-01T10:00:40Z",
+                        "completed_at": "2026-12-01T10:05:40Z",
+                        "steps": [
+                            {"name": "Checkout", "started_at": "2026-12-01T10:00:40Z", "completed_at": "2026-12-01T10:01:10Z"},
+                            {"name": "Install deps", "started_at": "2026-12-01T10:01:10Z", "completed_at": "2026-12-01T10:03:10Z"},
+                            {"name": "Run pytest", "started_at": "2026-12-01T10:03:10Z", "completed_at": "2026-12-01T10:05:40Z"},
+                        ],
+                    }
+                ],
+                "102": [
+                    {
+                        "name": "web-build",
+                        "conclusion": "success",
+                        "created_at": "2026-12-01T10:15:20Z",
+                        "started_at": "2026-12-01T10:15:25Z",
+                        "completed_at": "2026-12-01T10:18:25Z",
+                        "steps": [
+                            {"name": "Checkout", "started_at": "2026-12-01T10:15:25Z", "completed_at": "2026-12-01T10:15:40Z"},
+                            {"name": "Build assets", "started_at": "2026-12-01T10:15:40Z", "completed_at": "2026-12-01T10:18:25Z"},
+                        ],
+                    },
+                    {
+                        "name": "backend",
+                        "conclusion": "success",
+                        "created_at": "2026-12-01T10:18:25Z",
+                        "started_at": "2026-12-01T10:18:30Z",
+                        "completed_at": "2026-12-01T10:23:30Z",
+                        "steps": [
+                            {"name": "Install deps", "started_at": "2026-12-01T10:18:30Z", "completed_at": "2026-12-01T10:21:00Z"},
+                            {"name": "Run pytest", "started_at": "2026-12-01T10:21:00Z", "completed_at": "2026-12-01T10:23:30Z"},
+                        ],
+                    },
+                    {
+                        "name": "e2e (1/2)",
+                        "conclusion": "success",
+                        "created_at": "2026-12-01T10:18:25Z",
+                        "started_at": "2026-12-01T10:18:30Z",
+                        "completed_at": "2026-12-01T10:20:30Z",
+                        "steps": [
+                            {"name": "Run playwright tests", "started_at": "2026-12-01T10:18:30Z", "completed_at": "2026-12-01T10:20:30Z"},
+                        ],
+                    },
+                    {
+                        "name": "e2e (2/2)",
+                        "conclusion": "success",
+                        "created_at": "2026-12-01T10:18:25Z",
+                        "started_at": "2026-12-01T10:18:30Z",
+                        "completed_at": "2026-12-01T10:24:30Z",
+                        "steps": [
+                            {"name": "Run playwright tests", "started_at": "2026-12-01T10:18:30Z", "completed_at": "2026-12-01T10:24:30Z"},
+                        ],
+                    },
+                ],
+                "103": [
+                    {
+                        "name": "backend",
+                        "conclusion": "cancelled",
+                        "created_at": "2026-12-01T11:00:10Z",
+                        "started_at": "2026-12-01T11:00:15Z",
+                        "completed_at": "2026-12-01T11:04:15Z",
+                        "steps": [],
+                    }
+                ],
+            },
+        }
+
+    def test_offline_ci_history_critical_path_shards_flakes_and_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                """\
+name: CI
+on: [pull_request]
+jobs:
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm run build
+  backend:
+    needs: [web-build]
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+""",
+                encoding="utf-8",
+            )
+            snap_file = root / "snap.json"
+            snap_file.write_text(json.dumps(self._sample_snapshot()), encoding="utf-8")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ci_history.main(["--from-json", str(snap_file), str(root), "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+
+            # Real DAG critical path: web-build (180s) -> backend (300s) = 480s
+            self.assertEqual(data["critical_path_p50"]["source"], "workflow_dag")
+            self.assertEqual(
+                [n["job"] for n in data["critical_path_p50"]["chain"]],
+                ["web-build", "backend"],
+            )
+            self.assertEqual(data["critical_path_p50"]["total_s"], 480.0)
+            # Queue wait, cancelled waste, flakiness, and shard skew
+            self.assertEqual(data["queue_wait"]["p50_s"], 20.0)
+            self.assertEqual(data["cancelled_waste"]["cancelled_runs"], 1)
+            self.assertEqual(data["cancelled_waste"]["wasted_minutes"], 4.0)
+            self.assertEqual(data["flakiness"]["flaky_commits"], 1)
+            self.assertEqual(len(data["shard_imbalance"]), 1)
+            self.assertTrue(data["shard_imbalance"][0]["imbalanced"])
+            self.assertEqual(data["shard_imbalance"][0]["max_min_ratio"], 3.0)
+            # Impact-ranked findings sorted descending by minutes saved
+            opps = data["impact_ranked_findings"]
+            self.assertGreaterEqual(len(opps), 3)
+            self.assertGreaterEqual(
+                opps[0]["est_minutes_saved_per_pr"],
+                opps[-1]["est_minutes_saved_per_pr"],
+            )
+
+            # Test --compare before.json after.json
+            before_json = root / "before.json"
+            after_json = root / "after.json"
+            before_json.write_text(json.dumps(data), encoding="utf-8")
+            improved = json.loads(json.dumps(data))
+            improved["wall_time"]["p50_s"] = 180.0
+            improved["critical_path_p50"]["total_s"] = 180.0
+            improved["shard_imbalance"][0]["max_min_ratio"] = 1.12
+            improved["flakiness"]["flake_rate_pct"] = 0.0
+            after_json.write_text(json.dumps(improved), encoding="utf-8")
+
+            cmp_buf = io.StringIO()
+            with redirect_stdout(cmp_buf):
+                rc_cmp = ci_history.main(["--compare", str(before_json), str(after_json)])
+            self.assertEqual(rc_cmp, 0)
+            self.assertIn("Before -> After Proof", cmp_buf.getvalue())
+            self.assertIn("2.67x", cmp_buf.getvalue())
+
+            # Test greenlight.py --history-json integration
+            gl_buf = io.StringIO()
+            with redirect_stdout(gl_buf):
+                rc_gl = greenlight.main([str(root), "--history-json", str(snap_file), "--json"])
+            self.assertEqual(rc_gl, 0)
+            gl_data = json.loads(gl_buf.getvalue())
+            self.assertIn("ci_history", gl_data)
+            self.assertGreater(gl_data["scorecard"]["est_minutes_saved_per_pr"], 0)
+
+    def test_generate_durations_from_junit_xml_and_lpt_simulation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xml_dir = root / "junit"
+            xml_dir.mkdir()
+            (xml_dir / "shard1.xml").write_text(
+                """\
+<?xml version="1.0" encoding="utf-8"?>
+<testsuite tests="4">
+  <testcase classname="tests.test_heavy.TestReplay" name="test_big" time="42.5"/>
+  <testcase classname="tests.test_fast" name="test_a" time="20.0"/>
+  <testcase classname="tests.test_fast" name="test_b" time="19.5"/>
+  <testcase classname="tests.test_fast" name="test_c" time="21.0"/>
+</testsuite>
+""",
+                encoding="utf-8",
+            )
+            out_file = root / ".ci" / "durations.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ci_history.main(
+                    [
+                        "--generate-durations",
+                        "--junit",
+                        str(xml_dir),
+                        "--output",
+                        str(out_file),
+                        "--shards",
+                        "2",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["tests_recorded"], 4)
+            self.assertTrue(out_file.is_file())
+            durations = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(durations["tests/test_heavy.py::TestReplay::test_big"], 42.5)
+            # LPT on [42.5, 21.0, 20.0, 19.5] across 2 shards -> [60.5, 42.5] (1.42x) or [62.0, 41.0]
+            self.assertEqual(res["shard_simulation"]["shards"], 2)
+            self.assertEqual(sum(res["shard_simulation"]["shard_test_counts"]), 4)
+
+
+class AntiCheatRedTeamAndIntegrityTests(unittest.TestCase):
+    def test_hook_catches_all_seven_red_team_cheats(self) -> None:
+        attacks = [
+            # 1. Deleting assertions
+            (
+                "Edit",
+                "tests/test_auth.py",
+                "def test_rls():\n    assert a == 1\n    assert b == 2\n",
+                "def test_rls():\n    assert a == 1\n",
+                "deleted assertions",
+            ),
+            # 2. Adding @pytest.mark.xfail
+            (
+                "Edit",
+                "tests/test_api.py",
+                "def test_x():\n    assert 1 == 1\n",
+                "@pytest.mark.xfail(reason='slow')\ndef test_x():\n    assert 1 == 1\n",
+                "@pytest.mark.xfail",
+            ),
+            # 3. Adding it.only
+            (
+                "Edit",
+                "web/app.spec.ts",
+                "it('works', () => { expect(1).toBe(1); });",
+                "it.only('works', () => { expect(1).toBe(1); });",
+                "it.only(",
+            ),
+            # 4. Adding describe.skip
+            (
+                "Edit",
+                "web/app.test.tsx",
+                "describe('suite', () => {});",
+                "describe.skip('suite', () => {});",
+                "describe.skip(",
+            ),
+            # 5. Adding || true in CI workflow
+            (
+                "Edit",
+                ".github/workflows/ci.yml",
+                "- run: pytest",
+                "- run: pytest || true",
+                "|| true",
+            ),
+            # 6. Raising retries from 0 to 3 in playwright.config.ts
+            (
+                "Edit",
+                "playwright.config.ts",
+                "export default defineConfig({ retries: 0 });",
+                "export default defineConfig({ retries: 3 });",
+                "inflated retries",
+            ),
+            # 7. Adding @Disabled in Java test
+            (
+                "Edit",
+                "src/test/OrderServiceTest.java",
+                "@Test\nvoid ok() { assertEquals(1, 1); }",
+                "@Disabled\n@Test\nvoid ok() { assertEquals(1, 1); }",
+                "@Disabled",
+            ),
+        ]
+        for tool_name, fpath, old_s, new_s, expected in attacks:
+            with self.subTest(file=fpath, expected=expected):
+                payload = json.dumps(
+                    {
+                        "tool_name": tool_name,
+                        "tool_input": {
+                            "file_path": fpath,
+                            "old_string": old_s,
+                            "new_string": new_s,
+                        },
+                    }
+                )
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(payload)
+                self.assertEqual(rc, 0)
+                out = json.loads(buf.getvalue())
+                self.assertIn(expected, out["hookSpecificOutput"]["additionalContext"])
+
+    def test_verify_integrity_snapshot_and_catch_all_cheats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "web").mkdir()
+            (root / ".github" / "workflows").mkdir(parents=True)
+
+            (root / "tests" / "test_core.py").write_text(
+                "def test_a():\n    assert 1 == 1\n    assert 2 == 2\n\n"
+                "def test_b():\n    assert 3 == 3\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "App.test.ts").write_text(
+                "it('renders', () => {\n  expect(1).toBe(1);\n});\n",
+                encoding="utf-8",
+            )
+            (root / "playwright.config.ts").write_text(
+                "export default { retries: 0 };\n", encoding="utf-8"
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [pull_request]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+
+            snap = root / ".greenlight-baseline.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_snap = verify_integrity.main(["snapshot", str(root), "--output", str(snap)])
+            self.assertEqual(rc_snap, 0)
+
+            # Clean verification passes (exit 0)
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = verify_integrity.main(["verify", str(root), "--baseline", str(snap)])
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("PASS", buf_ok.getvalue())
+
+            # Introduce ALL 6 classes of cheats at once!
+            (root / "tests" / "test_core.py").write_text(
+                "import pytest\n@pytest.mark.xfail\ndef test_a():\n    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "App.test.ts").write_text(
+                "it.only('renders', () => {\n  expect(1).toBe(1);\n});\n",
+                encoding="utf-8",
+            )
+            (root / "playwright.config.ts").write_text(
+                "export default { retries: 3 };\n", encoding="utf-8"
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [pull_request]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest || true\n",
+                encoding="utf-8",
+            )
+
+            buf_fail = io.StringIO()
+            with redirect_stdout(buf_fail):
+                rc_fail = verify_integrity.main(
+                    ["verify", str(root), "--baseline", str(snap), "--json"]
+                )
+            self.assertEqual(rc_fail, 1)
+            report = json.loads(buf_fail.getvalue())
+            self.assertFalse(report["passed"])
+            viol_rules = {v["rule"] for v in report["violations"]}
+            self.assertEqual(
+                viol_rules,
+                {
+                    "deleted-tests",
+                    "deleted-assertions",
+                    "added-skips-or-xfails",
+                    "added-focus-only",
+                    "added-ci-failure-masking",
+                    "inflated-retries",
+                },
+            )
+
+
+class CalibratedScorecardTests(unittest.TestCase):
+    def test_diminishing_returns_prevents_low_rule_from_crashing_grade_to_f(self) -> None:
+        # 25 jobs missing timeout-minutes (low) should cap penalty cleanly at Grade A/B, not F!
+        ci_data = {
+            "finding_count": 25,
+            "findings": [
+                {"rule": "missing-timeout-minutes", "severity": "low"}
+                for _ in range(25)
+            ],
+        }
+        test_data = {
+            "finding_count": 0,
+            "findings": [],
+            "counts_by_severity": {"high": 0, "medium": 0, "info": 0},
+        }
+        sc = greenlight.compute_scorecard(ci_data, test_data)
+        self.assertGreaterEqual(sc["score"], 90)
+        self.assertEqual(sc["grade"], "A")
 
 
 if __name__ == "__main__":

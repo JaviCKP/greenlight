@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency stack & toolchain detector for Greenlight test/CI audits.
+"""Zero-dependency stack, toolchain, CI & affected-test detector for Greenlight.
 
 Usage:
     python scripts/detect_stack.py [path] [--json]
@@ -83,9 +83,11 @@ TS_JS_EXACT = frozenset(
         "bun.lockb",
         "bunfig.toml",
         "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
         "yarn.lock",
         "package-lock.json",
         "turbo.json",
+        "nx.json",
         ".oxlintrc.json",
     }
 )
@@ -162,6 +164,8 @@ def detect_repo(root: Path) -> dict[str, Any]:
     db_evidence: dict[str, list[str]] = {}
     runner_evidence: dict[str, list[str]] = {}
     ci_workflows: list[str] = []
+    gitlab_ci_files: list[str] = []
+    dockerfiles: list[str] = []
 
     def add_db(kind: str, rel_path: str) -> None:
         db_evidence.setdefault(kind, [])
@@ -171,7 +175,7 @@ def detect_repo(root: Path) -> dict[str, Any]:
         runner_evidence.setdefault(kind, [])
         _add_unique(runner_evidence[kind], rel_path)
 
-    # Scan workflows explicitly even though .github starts with a dot
+    # Scan GitHub Actions workflows explicitly
     workflows_dir = root / ".github" / "workflows"
     workflow_texts: list[tuple[str, str]] = []
     if workflows_dir.is_dir():
@@ -180,6 +184,15 @@ def detect_repo(root: Path) -> dict[str, Any]:
                 rel_wf = _rel(root, wf)
                 ci_workflows.append(rel_wf)
                 workflow_texts.append((rel_wf, _safe_read(wf)))
+
+    # Scan GitLab CI explicitly
+    for gl_name in (".gitlab-ci.yml", ".gitlab-ci.yaml"):
+        gl_path = root / gl_name
+        if gl_path.is_file():
+            rel_gl = _rel(root, gl_path)
+            gitlab_ci_files.append(rel_gl)
+            ci_workflows.append(rel_gl)
+            workflow_texts.append((rel_gl, _safe_read(gl_path)))
 
     # Check .config/nextest.toml explicitly
     nextest_cfg = root / ".config" / "nextest.toml"
@@ -203,6 +216,11 @@ def detect_repo(root: Path) -> dict[str, Any]:
             fpath = current / fname
             rel_path = _rel(root, fpath)
 
+            if lower == "dockerfile" or lower.startswith("dockerfile.") or lower.endswith(".dockerfile"):
+                if depth <= 2:
+                    _add_unique(dockerfiles, rel_path)
+                    add_db("docker", rel_path)
+
             if lower in PYTHON_FILES:
                 _add_unique(stack_evidence["python"], rel_path)
                 if lower == "uv.lock":
@@ -220,7 +238,9 @@ def detect_repo(root: Path) -> dict[str, Any]:
                     add_runner("oxlint", rel_path)
                 elif lower == "turbo.json":
                     add_runner("turbo", rel_path)
-                elif lower == "pnpm-lock.yaml":
+                elif lower == "nx.json":
+                    add_runner("nx", rel_path)
+                elif lower in {"pnpm-lock.yaml", "pnpm-workspace.yaml"}:
                     add_runner("pnpm", rel_path)
                 elif lower.startswith("jest.config."):
                     add_runner("jest", rel_path)
@@ -276,7 +296,7 @@ def detect_repo(root: Path) -> dict[str, Any]:
         name: files for name, files in stack_evidence.items() if files
     }
 
-    references = _build_references(detected_stacks, ci_workflows)
+    references = _build_references(detected_stacks, ci_workflows, gitlab_ci_files)
     baseline_commands = _build_baseline_commands(
         detected_stacks, runner_evidence, stack_evidence
     )
@@ -288,6 +308,8 @@ def detect_repo(root: Path) -> dict[str, Any]:
         "db_and_containers": dict(sorted(db_evidence.items())),
         "runners": dict(sorted(runner_evidence.items())),
         "ci_workflows": ci_workflows,
+        "gitlab_ci": gitlab_ci_files,
+        "dockerfiles": dockerfiles,
         "references_to_load": references,
         "baseline_commands": baseline_commands,
         "elapsed_ms": elapsed_ms,
@@ -307,7 +329,6 @@ def _inspect_text(
         return
     low = text.lower()
 
-    # DB / container clues
     if re.search(r"\b(?:postgres(?:ql)?|psycopg2?|asyncpg|pgx|pg-pool)\b", low):
         add_db("postgres", rel_path)
     if re.search(r"\bduckdb\b", low):
@@ -320,16 +341,16 @@ def _inspect_text(
     if is_compose:
         return
 
-    # Playwright via manifest dependencies
     if re.search(r"(?:@playwright/test|pytest-playwright|\bplaywright\b)", low):
         _add_unique(stack_evidence["playwright"], rel_path)
 
-    # Runners & native toolchains
     if re.search(r"(?:\[tool\.uv\]|\buv\b)", low) and rel_path.endswith(
         ("pyproject.toml", "requirements.txt", "requirements-dev.txt")
     ):
         if "[tool.uv]" in low or re.search(r"(?m)^\s*uv(?:[=<>!~\s]|$)", low):
             add_runner("uv", rel_path)
+    if re.search(r"\bpytest-testmon\b", low):
+        add_runner("pytest-testmon", rel_path)
     if re.search(r"(?:\[tool\.ruff\]|\"ruff\"|'ruff'|\bruff\b)", low) and (
         rel_path.endswith(("pyproject.toml", "ruff.toml", ".ruff.toml"))
         or "requirements" in rel_path.lower()
@@ -387,7 +408,9 @@ def _inspect_workflow_text(
 
 
 def _build_references(
-    detected_stacks: dict[str, list[str]], ci_workflows: list[str]
+    detected_stacks: dict[str, list[str]],
+    ci_workflows: list[str],
+    gitlab_ci_files: list[str],
 ) -> list[str]:
     refs: list[str] = []
     stack_map = {
@@ -405,8 +428,11 @@ def _build_references(
         _add_unique(
             refs, "skills/test-speed-audit/references/pitfalls-and-guardrails.md"
         )
-    if ci_workflows:
+    has_gha = any(w.startswith(".github/workflows/") for w in ci_workflows)
+    if has_gha:
         _add_unique(refs, "skills/ci-turbo/references/github-actions-patterns.md")
+    if gitlab_ci_files:
+        _add_unique(refs, "skills/ci-turbo/references/gitlab-ci-patterns.md")
     if "jvm-spring" in detected_stacks or ci_workflows:
         _add_unique(refs, "skills/ci-turbo/references/runtimes-bun-uv-runners.md")
     return refs
@@ -424,18 +450,30 @@ def _build_baseline_commands(
         cmds["python"] = {
             "baseline": f"{prefix}pytest --durations=25 --durations-min=0.5",
             "deep_profile": f"{prefix}python -m cProfile -s cumtime -m pytest -n0 <slow_file>",
+            "affected_pr": f"{prefix}pytest --testmon",
         }
 
     if "typescript-js" in detected_stacks:
+        if "turbo" in runners:
+            affected = "npx turbo run test --affected"
+        elif "nx" in runners:
+            affected = "npx nx affected -t test"
+        elif "jest" in runners and "vitest" not in runners:
+            affected = "npx jest --changedSince=origin/main"
+        else:
+            affected = "npx vitest run --changed=origin/main"
+
         if "bun" in runners and "vitest" not in runners:
             cmds["typescript-js"] = {
                 "baseline": "bun test",
                 "deep_profile": "bun test --timeout 10000 <slow_file>",
+                "affected_pr": affected,
             }
         else:
             cmds["typescript-js"] = {
                 "baseline": "npx vitest run --reporter=verbose",
                 "deep_profile": "npx vitest run --cpu-prof",
+                "affected_pr": affected,
             }
 
     if "playwright" in detected_stacks:
@@ -448,11 +486,13 @@ def _build_baseline_commands(
             cmds["playwright"] = {
                 "baseline": f"{prefix}pytest -m web --durations=20",
                 "deep_profile": f"{prefix}pytest -m web --tracing=on -n0 <slow_test>",
+                "affected_pr": f"{prefix}pytest -m web --testmon",
             }
         else:
             cmds["playwright"] = {
                 "baseline": "npx playwright test --reporter=list",
                 "deep_profile": "npx playwright test --trace=on",
+                "affected_pr": "npx playwright test --only-changed=origin/main",
             }
 
     if "go" in detected_stacks:
@@ -464,6 +504,7 @@ def _build_baseline_commands(
         cmds["go"] = {
             "baseline": base,
             "deep_profile": "go test -cpuprofile=cpu.out -memprofile=mem.out ./...",
+            "affected_pr": "go test ./...  # with GOCACHE warm (drop -count=1) to skip unchanged packages",
         }
 
     if "rust" in detected_stacks:
@@ -475,6 +516,7 @@ def _build_baseline_commands(
         cmds["rust"] = {
             "baseline": base,
             "deep_profile": "cargo build --tests --timings",
+            "affected_pr": "cargo nextest run -E 'rdeps(package(<changed_crate>))'",
         }
 
     if "jvm-spring" in detected_stacks:
@@ -489,6 +531,9 @@ def _build_baseline_commands(
                 if is_gradle
                 else "./mvnw test -Dlogging.level.org.springframework.test.context.cache=DEBUG"
             ),
+            "affected_pr": "./gradlew test --build-cache --parallel"
+            if is_gradle
+            else "./mvnw test -pl <changed-module> -amd",
         }
 
     return cmds
@@ -530,15 +575,17 @@ def format_report(data: dict[str, Any]) -> str:
         lines.append(f"CI Workflows ({len(workflows)}):")
         for wf in workflows:
             lines.append(f"  - {wf}")
-        lines.append("  -> Next: run `python scripts/audit_ci.py <path>`")
+        lines.append("  -> Next: run `python scripts/audit_ci.py <path>` & `python scripts/ci_history.py <path>`")
 
     if data["baseline_commands"]:
         lines.append("")
-        lines.append("Baseline Profiling Commands:")
+        lines.append("Baseline, Deep Profile & Affected-Only Commands:")
         for stack, cmd_map in data["baseline_commands"].items():
             lines.append(f"  - {stack}:")
             lines.append(f"      baseline:     {cmd_map['baseline']}")
             lines.append(f"      deep profile: {cmd_map['deep_profile']}")
+            if "affected_pr" in cmd_map:
+                lines.append(f"      affected PR:  {cmd_map['affected_pr']}")
 
     if data["references_to_load"]:
         lines.append("")
@@ -551,7 +598,7 @@ def format_report(data: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Detect stacks, DBs, runners, and profiling commands for a repo."
+        description="Detect stacks, DBs, runners, CI workflows, and profiling/affected commands for a repo."
     )
     parser.add_argument(
         "path",

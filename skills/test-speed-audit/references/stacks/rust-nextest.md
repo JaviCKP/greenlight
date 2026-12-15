@@ -26,6 +26,7 @@ cargo nextest run \
   --partition hash:${{ matrix.shard }}/${{ matrix.total }}
 ```
 - **Why `hash:i/n`:** Deterministically hashes test names so newly added tests stay evenly balanced across shards without hot spots.
+- **Affected-only PR runs (`rdeps()`):** In large Rust workspaces, compute changed crates from `git diff --name-only origin/main...HEAD` and run `cargo nextest run -E 'rdeps(package(<changed_crate>))'` on PRs (testing only modified crates + reverse dependents) while running the full workspace on `main` and `merge_group`.
 
 ---
 

@@ -1,9 +1,9 @@
 {
-  "description": "Non-intrusive greenlight Rule #2 reminder when an edit adds fixed sleeps or skipped tests.",
+  "description": "Greenlight Rule #2 anti-cheat guardrail: flags deleted assertions/tests, skips/xfails/.only/@Disabled, fixed sleeps, CI || true/continue-on-error masking, and inflated test retries.",
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Edit|Write",
+        "matcher": "Edit|MultiEdit|Write",
         "hooks": [
           {
             "type": "command",

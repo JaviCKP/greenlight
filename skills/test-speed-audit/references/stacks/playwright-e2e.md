@@ -63,9 +63,9 @@ export default defineConfig({
 });
 ```
 
-- Run matrix shards with `npx playwright test --shard=${{ matrix.shard }}/4`.
-- Upload each shard's `blob-report` with `if: ${{ !cancelled() }}` under a unique artifact name `blob-report-${{ matrix.shard }}`.
-- Merge in a fast follow-up job (`if: ${{ !cancelled() }}`) via `actions/download-artifact@v4` with `pattern: blob-report-*` and **`merge-multiple: true`**, then `npx playwright merge-reports --reporter html ./all-blob-reports`.
+- Run matrix shards with `npx playwright test --shard=${{ matrix.shard }}/4` (or `npx playwright test --only-changed=origin/main` on targeted frontend PRs, keeping full E2E on `main` and `merge_group`).
+- Upload each shard's `blob-report` with `if: ${{ !cancelled() }}` under a unique artifact name `blob-report-${{ matrix.shard }}` via `actions/upload-artifact@v7`.
+- Merge in a fast follow-up job (`if: ${{ !cancelled() }}`) via `actions/download-artifact@v8` with `pattern: blob-report-*` and **`merge-multiple: true`**, then `npx playwright merge-reports --reporter html ./all-blob-reports`.
 - **Shard sizing rule:** Aim for **5–10 minutes per shard**; over-sharding wastes more minutes on checkout + Chromium setup than it saves.
 
 ---
