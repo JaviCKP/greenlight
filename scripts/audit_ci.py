@@ -481,7 +481,7 @@ BACKEND_CORE_NAME_RE = re.compile(
 WEB_ONLY_NAME_RE = re.compile(r"(?:e2e|playwright|browser|web|frontend|ui)", re.I)
 PW_INSTALL_RE = re.compile(r"\bplaywright(?:-core)?\s+install\b", re.I)
 PW_FILTERED_RUN_RE = re.compile(
-    r"(?:\bplaywright\s+test\b|pytest[^\n]*(?:-m\s+['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright)))",
+    r"(?:\bplaywright\s+test\b|pytest[^\n]*(?:-m['\"]?\s*,?\s*['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright)))",
     re.I,
 )
 
@@ -587,7 +587,7 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
             runs_unfiltered_pytest = bool(
                 re.search(r"\bpytest\b", all_runs)
                 and not re.search(
-                    r"pytest[^\n]*(?:-m\s+['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright))",
+                    r"pytest[^\n]*(?:-m['\"]?\s*,?\s*['\"]?(?:web|e2e|browser)|tests?/(?:e2e|web|browser|playwright))",
                     all_runs,
                 )
             )

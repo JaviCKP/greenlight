@@ -16,11 +16,9 @@ Audit the target repository (`$ARGUMENTS`, defaulting to `.`) and deliver **ONE 
 ## Execution Protocol
 
 1. **Instant Telemetry First (Before Manual Grepping):**
-   Run Greenlight's stdlib detectors against the target path (`${CLAUDE_PLUGIN_ROOT}` in Claude Code, or this plugin's root directory in Antigravity/Cursor/Codex/OpenCode):
+   Run Greenlight's unified stdlib entrypoint against the target path (`${CLAUDE_PLUGIN_ROOT}` in Claude Code, or this plugin's root directory in Antigravity/Cursor/Codex/OpenCode). It runs `scripts/detect_stack.py`, `scripts/audit_tests.py`, and `scripts/audit_ci.py` in a single pass with a 0–100 scorecard (use `--json` or run the individual scripts when you need full untruncated lists):
    ```bash
-   python "${CLAUDE_PLUGIN_ROOT}/scripts/detect_stack.py" "${ARGUMENTS:-.}"
-   python "${CLAUDE_PLUGIN_ROOT}/scripts/audit_tests.py" "${ARGUMENTS:-.}"
-   python "${CLAUDE_PLUGIN_ROOT}/scripts/audit_ci.py" "${ARGUMENTS:-.}"
+   python "${CLAUDE_PLUGIN_ROOT}/scripts/greenlight.py" "${ARGUMENTS:-.}"
    ```
 2. **Load Only the Relevant Playbooks:**
    - Follow [test-speed-audit/SKILL.md](../skills/test-speed-audit/SKILL.md) end-to-end.

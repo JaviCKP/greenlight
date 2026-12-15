@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import audit_ci  # noqa: E402
 import audit_tests  # noqa: E402
 import detect_stack  # noqa: E402
+import greenlight  # noqa: E402
 import guardrail_hook  # noqa: E402
 
 EXPECTED_REPO_URL = "https://github.com/JaviCKP/greenlight"
@@ -181,12 +182,14 @@ class ManifestAndContentTests(unittest.TestCase):
         brittle_cmd = (REPO_ROOT / "commands" / "brittle.md").read_text(
             encoding="utf-8"
         )
+        self.assertIn("scripts/greenlight.py", tsa_text)
         self.assertIn("scripts/detect_stack.py", tsa_text)
         self.assertIn("scripts/audit_tests.py", tsa_text)
         self.assertIn("scripts/audit_ci.py", tsa_text)
         self.assertIn("scripts/audit_ci.py", ci_text)
         self.assertIn("scripts/detect_stack.py", ci_text)
         self.assertIn("scripts/audit_tests.py", hst_text)
+        self.assertIn("scripts/greenlight.py", audit_cmd)
         self.assertIn("scripts/audit_tests.py", audit_cmd)
         self.assertIn("scripts/audit_tests.py", brittle_cmd)
 
@@ -574,6 +577,20 @@ jobs:
           node-version: "22"
           cache: pnpm
       - run: pnpm install --frozen-lockfile && npx playwright test --shard=${{ matrix.shard }}/4
+
+  web-pytest-sharded:
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - run: uv run playwright install chromium
+      - run: |
+          uv run python -c '
+          import subprocess
+          subprocess.call(["uv", "run", "pytest", "-m", "web", "-n", "auto"])
+          '
 """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -885,6 +902,81 @@ class GuardrailHookTests(unittest.TestCase):
                     rc = guardrail_hook.main(bad)
                 self.assertEqual(rc, 0)
                 self.assertEqual(buf.getvalue().strip(), "")
+
+
+class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_dogfood_greenlight_repo_scores_grade_a_and_has_valid_icon(self) -> None:
+        # Plugin directory icon must be a square PNG (512..2048px)
+        icon_path = REPO_ROOT / "assets" / "icon.png"
+        self.assertTrue(icon_path.is_file(), "Missing assets/icon.png")
+        raw = icon_path.read_bytes()
+        self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+        width = int.from_bytes(raw[16:20], "big")
+        height = int.from_bytes(raw[20:24], "big")
+        self.assertEqual(width, height)
+        self.assertGreaterEqual(width, 512)
+        self.assertLessEqual(width, 2048)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = greenlight.main([str(REPO_ROOT), "--strict", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["scorecard"]["grade"], "A")
+        self.assertEqual(data["scorecard"]["score"], 100)
+        self.assertFalse(data["scorecard"]["strict_fail"])
+
+    def test_messy_repo_emits_scorecard_findings_and_strict_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                '[project]\ndependencies = ["pytest"]\n', encoding="utf-8"
+            )
+            (root / "package.json").write_text(
+                json.dumps({"devDependencies": {"vitest": "^3.0.0"}}),
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: pip install -r requirements.txt && pytest\n",
+                encoding="utf-8",
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_app.py").write_text(
+                "import time\ndef test_slow():\n    time.sleep(0.5)\n",
+                encoding="utf-8",
+            )
+            (root / "web").mkdir()
+            (root / "web" / "App.test.tsx").write_text(
+                "it('ok', () => { expect(1).toBe(1); });\n", encoding="utf-8"
+            )
+
+            buf_json = io.StringIO()
+            with redirect_stdout(buf_json):
+                rc_advisory = greenlight.main([str(root), "--json"])
+            self.assertEqual(rc_advisory, 0)
+            data = json.loads(buf_json.getvalue())
+            self.assertTrue(data["scorecard"]["strict_fail"])
+            self.assertLess(data["scorecard"]["score"], 75)
+            self.assertIn(data["scorecard"]["grade"], {"C", "D", "F"})
+
+            buf_text = io.StringIO()
+            with redirect_stdout(buf_text):
+                rc_strict = greenlight.main([str(root), "--strict"])
+            self.assertEqual(rc_strict, 1)
+            report = buf_text.getvalue()
+            self.assertIn("Greenlight Audit | Grade", report)
+            self.assertIn("Vitest:", report)
+            self.assertIn("CI Findings", report)
+            self.assertIn("Test Findings", report)
+            self.assertIn("Next - Baseline Profilers:", report)
+
+    def test_missing_path_returns_exit_2(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = greenlight.main(["/nonexistent_greenlight_cli_xyz"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

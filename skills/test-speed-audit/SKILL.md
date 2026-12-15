@@ -28,13 +28,13 @@ Treat slow test suites as bugs and eliminate them in **one complete pass**: run 
 
 ### 1A. Run Instant Stack, Test & CI Telemetry First (Before Manual Grepping)
 
-Always invoke Greenlight's zero-dependency stdlib scripts first (`<plugin_root>` is `${CLAUDE_PLUGIN_ROOT}` in Claude Code or this plugin's directory in Antigravity/Cursor/Codex/OpenCode):
+Always invoke Greenlight's zero-dependency stdlib entrypoint first (`<plugin_root>` is `${CLAUDE_PLUGIN_ROOT}` in Claude Code or this plugin's directory in Antigravity/Cursor/Codex/OpenCode). It runs `scripts/detect_stack.py`, `scripts/audit_tests.py`, and `scripts/audit_ci.py` together in one pass:
 
 ```bash
-python <plugin_root>/scripts/detect_stack.py .
-python <plugin_root>/scripts/audit_tests.py .
-python <plugin_root>/scripts/audit_ci.py .
+python <plugin_root>/scripts/greenlight.py .
 ```
+
+Run the individual scripts (`detect_stack.py`, `audit_tests.py`, `audit_ci.py`) or `--json` when you need full untruncated findings for a specific layer.
 
 Use the emitted stack list, test antipattern findings (including the Vitest `isolate: false` partition map), baseline commands, and CI findings to jump straight into deep profiling — no blind grepping.
 

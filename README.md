@@ -127,14 +127,18 @@ first, then returns one complete plan before any edit.
 
 | Command | Does |
 | :-- | :-- |
-| `/greenlight:audit` | Runs the full five-layer sweep, starting with `detect_stack.py`, `audit_tests.py`, `audit_ci.py`, and the profiler for your stack. Returns one quantified master plan. |
+| `/greenlight:audit` | Runs the full five-layer sweep, starting with `greenlight.py` (stack, test, and CI telemetry in one pass) plus the profiler for your stack. Returns one quantified master plan. |
 | `/greenlight:ci` | Runs `audit_ci.py` over `.github/workflows/*.yml`, maps the critical path, and returns one CI plan. |
 | `/greenlight:brittle` | Runs `audit_tests.py` and sorts brittle tests into `KEEP_STRICT` and `SAFE_TO_RELAX`. Never touches a security, RLS, ACL or schema invariant. |
 
 ### Scripts
 
-Python standard library only. Windows, macOS and Linux. Each finishes in under 0.2 seconds.
+Python standard library only. Windows, macOS and Linux. Run everything in one command, or run each check on its own. Every script finishes in under 0.2 seconds.
 
+- [`scripts/greenlight.py`](scripts/greenlight.py) runs all three checks below in
+  a single pass, prints an `A–F` scorecard (0–100), Vitest partition stats, the
+  highest-severity CI and test findings, and the exact profiling commands and
+  playbooks to load next. Supports `--json` and `--strict` for CI gating.
 - [`scripts/detect_stack.py`](scripts/detect_stack.py) finds what the repo runs on:
   Python and pytest, TypeScript with Vitest, Bun or Next.js, Playwright, Go, Rust,
   JVM and Spring Boot, plus the databases. It prints the exact profiling commands
@@ -151,19 +155,22 @@ Python standard library only. Windows, macOS and Linux. Each finishes in under 0
   `isolate: false` partition map (`dom-shared` vs. `dom-isolated`).
 
 ```text
-$ python scripts/detect_stack.py . && python scripts/audit_ci.py . && python scripts/audit_tests.py .
-Greenlight Stack Detection (12.7ms) — python, typescript-js, playwright | db: postgres | runners: pytest, uv, vitest
-Greenlight CI Audit (1.2ms) — 3 findings:
+$ python scripts/greenlight.py .
+Greenlight Audit | Grade D (53/100) | 18.4ms
+Target: /path/to/repo
+
+Detected:  stacks: python, typescript-js, playwright | runners: pytest, uv, vitest | db: postgres | workflows: 1 | test files: 18
+Summary:   CI 3 (high: 3, medium: 0, low: 0) | Tests 2 (high: 1, medium: 1, info: 0)
+Vitest:    dom-shared 14/17 (82.4%) isolate:false candidates | dom-isolated 3 (17.6%)
+
+CI Findings (3):
   [HIGH] [missing-concurrency] .github/workflows/ci.yml:1 (job: (workflow))
   [HIGH] [serial-needs-build-blocks-core] .github/workflows/ci.yml:10 (job: backend)
   [HIGH] [pip-without-uv-or-cache] .github/workflows/ci.yml:14 (job: backend)
-Greenlight Test Suite Audit (20.3ms) — 18 test files scanned (python: 1, js_ts: 17)
-Vitest `isolate: false` Partition Map (17 JS/TS test files):
-  - dom-shared   (isolate: false candidates): 14 files (82.4%) — no vi.mock/vi.doMock/vi.resetModules/jest.mock
-  - dom-isolated (keep isolate: true):        3 files (17.6%) — uses module mocks
-Findings: 2 (high: 1, medium: 1, info: 0)
-  [HIGH]   [fixed-sleep] tests/test_api.py:3 — Fixed sleep `time.sleep(...)` adds wall time and race flakiness.
-  [MEDIUM] [brittle-magic-count] tests/test_api.py:4 — Hardcoded count `len(tools) == 24` breaks on benign additions.
+
+Test Findings (2):
+  [HIGH] [fixed-sleep] tests/test_api.py:3
+  [MEDIUM] [brittle-magic-count] tests/test_api.py:4
 ```
 
 ### Guardrail hook
@@ -214,7 +221,7 @@ that match your repo, so the agent's context stays small.
 plugin.json            Antigravity manifest
 commands/              /greenlight:audit, /greenlight:ci, /greenlight:brittle
 hooks/                 auto-discovered PostToolUse anti-cheat guardrail hook
-scripts/               detect_stack.py, audit_ci.py, audit_tests.py, guardrail_hook.py
+scripts/               greenlight.py, detect_stack.py, audit_ci.py, audit_tests.py, guardrail_hook.py
 skills/
   test-speed-audit/    SKILL.md, pitfalls, five stack playbooks
   ci-turbo/            SKILL.md, GitHub Actions patterns, runtimes and runners

@@ -23,6 +23,8 @@ jobs:
           python-version: "3.12"
       - name: Run zero-dependency self-test suite
         run: python -B -m unittest discover -s tests -v
+      - name: Dogfood unified Greenlight audit on this repo
+        run: python -B scripts/greenlight.py . --strict
       - name: Dogfood CI bottleneck audit on this repo
         run: python -B scripts/audit_ci.py . --strict
       - name: Dogfood static test-suite audit on this repo
