@@ -262,8 +262,8 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     ci_c = sc["ci_counts_by_severity"]
     t_c = sc["test_counts_by_severity"]
     est_part = (
-        f" | Est. savings: ~{sc['est_minutes_saved_per_pr']}m/PR"
-        if sc.get("est_minutes_saved_per_pr", 0) > 0
+        f" | Heuristic est. savings: ~{sc['est_minutes_saved_per_pr']}m/PR"
+        if sc.get("est_minutes_saved_per_pr", 0) > 0 and "ci_history" not in data
         else ""
     )
     lines.append(
@@ -301,10 +301,11 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
         if "ci_history" in data and data["ci_history"].get("impact_ranked_findings"):
             opps = data["ci_history"]["impact_ranked_findings"]
             lines.append("")
-            lines.append(f"Top Impact-Ranked CI Optimizations ({len(opps)}):")
+            lines.append(f"Top Prioritized CI Optimizations ({len(opps)}, measured telemetry first):")
             for idx, item in enumerate(opps[:top], start=1):
+                tag = "MEASURED" if item.get("basis") == "measured" else "HEURISTIC EST."
                 lines.append(
-                    f"  {idx}. [~{item['est_minutes_saved_per_pr']:.2f}m/PR] [{item['severity'].upper()}] [{item['rule']}] {item['target']}"
+                    f"  {idx}. [{tag} {item['est_minutes_saved_per_pr']:.2f}m/PR] [{item['severity'].upper()}] [{item['rule']}] {item['target']}"
                 )
                 lines.append(f"     Fix: {item['fix']}")
         elif ci_findings:

@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Zero-dependency test-suite anti-cheat & assertion-integrity verifier for Greenlight (Rule #2).
+"""Zero-dependency test-suite integrity & runner-collection verifier for Greenlight (Rule #2).
 
-Proves mathematically that an optimization pass deleted ZERO tests, deleted ZERO
-assertions, introduced ZERO skips/xfails/.only/@Disabled/#[ignore], added ZERO
-CI failure masking (`|| true`, `continue-on-error: true`, `allow_failure: true`),
-and did NOT inflate test retry counts (`retries: 0 -> 3`, `--reruns`).
+Combines TWO complementary checks to guard against shortcuts during optimization:
+  1. Runner-collected test inventory (`--collect` or `--collect-cmd`):
+     Executes your actual test runner's discovery command (`pytest --collect-only -q`,
+     `vitest list`, `playwright test --list`, `go test -list`, `cargo nextest list`,
+     or `python -m unittest`) before and after, failing if ANY collected test ID disappears
+     (catches `-k 'not rls'`, Vitest `exclude: ['**/*']`, `testIgnore`, renamed tests, etc.).
+  2. Structural static integrity diff (snapshot/verify OR `--base <git-ref>`):
+     Tracks tests, total assertions, strict comparison assertions (`assert x == 42` vs `assert x`),
+     early `return` inside test functions, numeric tolerances (`1e-6` -> `0.5`, `toBeCloseTo`),
+     skips/xfails/@Disabled/#[ignore], `.only` focus filters, CI failure masking/disabling
+     (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`, `when: never`),
+     test exclusion patterns (`-k 'not ...'`, `exclude:`, `testPathIgnorePatterns`), and max retries.
 
-Two modes:
-  1. Snapshot + Verify:
-     python scripts/verify_integrity.py snapshot [path] --output .greenlight-baseline.json
-     python scripts/verify_integrity.py verify   [path] --baseline .greenlight-baseline.json
-  2. Git-Ref Diff (no pre-snapshot needed!):
-     python scripts/verify_integrity.py verify   [path] --base HEAD
-     python scripts/verify_integrity.py verify   [path] --base origin/main
+Note: Static checks + runner collection catch structural shortcuts and missing tests,
+not arbitrary semantic bugs inside assertions; always pair with real test execution.
+
+Usage:
+    python scripts/verify_integrity.py snapshot [path] [--output .greenlight-baseline.json] [--collect]
+    python scripts/verify_integrity.py verify   [path] [--baseline .greenlight-baseline.json] [--collect]
+    python scripts/verify_integrity.py verify   [path] --base HEAD
 """
 
 from __future__ import annotations
@@ -22,6 +30,7 @@ import ast
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -49,35 +58,102 @@ _PY_FALLBACK_SKIP_RE = re.compile(
     r"@pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.(?:skip|xfail)\s*\(|@(?:unittest\.)?skip(?:If|Unless)?\b"
 )
 _WORKFLOW_MASK_RE = re.compile(
-    r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b)",
+    r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b"
+    r"|^\s*(?:-\s+)?if\s*:\s*['\"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['\"]?\s*$|^\s*(?:-\s+)?when\s*:\s*never\b)",
     re.I,
 )
+_EXCLUSION_RE = re.compile(
+    r"(?:\s-k\s+['\"]?[^'\"]*\bnot\b|--ignore(?:=|\s+)|--deselect(?:=|\s+)|--grep-invert\b"
+    r"|\s-E\s+['\"]?[^'\"]*\bnot\b|\bexclude\s*:\s*\[|\btestPathIgnorePatterns\s*:|\btestIgnore\s*:)",
+    re.I,
+)
+_BARE_RETURN_RE = re.compile(r"^\s*return(?:\s+None)?\s*;?\s*$")
 
 
-def _count_python_metrics(text: str) -> dict[str, int]:
-    """Count tests, assertions, and skips in a Python test file using AST (with regex fallback)."""
+# ---------------------------------------------------------------------------
+# Python AST & multi-language structural counters
+# ---------------------------------------------------------------------------
+
+def _expr_has_strict_comparison(expr: ast.AST) -> bool:
+    """Return True if an `assert` expression contains an actual comparison (==, !=, <, in, is)."""
+    if isinstance(expr, ast.Compare):
+        return True
+    if isinstance(expr, ast.BoolOp):
+        return any(_expr_has_strict_comparison(v) for v in expr.values)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return _expr_has_strict_comparison(expr.operand)
+    return False
+
+
+def _func_has_early_return(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Return True if a test function has an unconditional `return` in its top-level body."""
+    body = func.body
+    # Ignore leading docstring
+    start = 1 if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)) else 0
+    for idx in range(start, len(body)):
+        stmt = body[idx]
+        if isinstance(stmt, ast.Return):
+            # Any top-level unconditional `return` inside a `def test_*` is either skipping remaining code or returning early with no check!
+            return True
+    return False
+
+
+def _count_python_metrics(text: str) -> dict[str, Any]:
+    """Count tests, assertions, strict assertions, early returns, tolerances, and skips via AST."""
+    max_tol, min_dig = guardrail_hook._extract_tolerance_bounds(text, is_hash_comment=True)
     try:
         tree = ast.parse(text)
     except SyntaxError:
         tests = len(re.findall(r"^\s*(?:async\s+)?def\s+test_\w+\s*\(", text, re.M))
-        asserts = len(
-            re.findall(
-                r"(?:^\s*assert\b|\bself\.assert[A-Z]\w*\s*\(|\bpytest\.(?:raises|warns)\s*\(|\bexpect\s*\()",
-                text,
-                re.M,
-            )
-        )
+        asserts = guardrail_hook._count_matches(text, guardrail_hook.ASSERTION_PATTERNS["py"], True)
+        strict_a = guardrail_hook._count_matches(text, guardrail_hook.STRICT_ASSERTION_PATTERNS["py"], True)
         skips = len(_PY_FALLBACK_SKIP_RE.findall(text))
-        return {"tests": tests, "assertions": asserts, "skips": skips, "only": 0}
+        early_ret = len(re.findall(r"^\s+return(?:\s+None)?\s*$", text, re.M))
+        return {
+            "tests": tests,
+            "assertions": asserts,
+            "strict_assertions": strict_a,
+            "early_returns": early_ret,
+            "max_tolerance": max_tol,
+            "min_precision_digits": min_dig,
+            "skips": skips,
+            "only": 0,
+        }
 
     tests = 0
     assertions = 0
+    strict_assertions = 0
+    early_returns = 0
     skips = 0
+
+    strict_unittest_methods = {
+        "assertEqual",
+        "assertNotEqual",
+        "assertAlmostEqual",
+        "assertNotAlmostEqual",
+        "assertIn",
+        "assertNotIn",
+        "assertIs",
+        "assertIsNot",
+        "assertRaises",
+        "assertRaisesRegex",
+        "assertDictEqual",
+        "assertListEqual",
+        "assertSetEqual",
+        "assertCountEqual",
+        "assertRegex",
+        "assertGreater",
+        "assertGreaterEqual",
+        "assertLess",
+        "assertLessEqual",
+    }
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name.startswith("test_"):
                 tests += 1
+                if _func_has_early_return(node):
+                    early_returns += 1
             for dec in node.decorator_list:
                 target = dec.func if isinstance(dec, ast.Call) else dec
                 chain = audit_tests._attr_chain(target)
@@ -95,29 +171,47 @@ def _count_python_metrics(text: str) -> dict[str, int]:
                     skips += 1
         elif isinstance(node, ast.Assert):
             assertions += 1
+            if _expr_has_strict_comparison(node.test):
+                strict_assertions += 1
         elif isinstance(node, ast.Call):
             chain = audit_tests._attr_chain(node.func)
             if not chain:
                 continue
             if len(chain) >= 2 and chain[-1].startswith("assert") and chain[-1] != "assert":
                 assertions += 1
+                if chain[-1] in strict_unittest_methods:
+                    strict_assertions += 1
             elif chain in (["pytest", "raises"], ["pytest", "warns"]):
                 assertions += 1
+                strict_assertions += 1
             elif chain[-1] == "expect":
                 assertions += 1
             elif chain in (["pytest", "skip"], ["pytest", "xfail"]):
                 skips += 1
 
-    return {"tests": tests, "assertions": assertions, "skips": skips, "only": 0}
+    return {
+        "tests": tests,
+        "assertions": assertions,
+        "strict_assertions": strict_assertions,
+        "early_returns": early_returns,
+        "max_tolerance": max_tol,
+        "min_precision_digits": min_dig,
+        "skips": skips,
+        "only": 0,
+    }
 
 
-def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, int]:
+def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
     cleaned = audit_tests._strip_c_style_comments(text)
     assert_re = guardrail_hook.ASSERTION_PATTERNS[lang]
+    strict_re = guardrail_hook.STRICT_ASSERTION_PATTERNS[lang]
     test_re = guardrail_hook.TEST_DEF_PATTERNS[lang]
+    max_tol, min_dig = guardrail_hook._extract_tolerance_bounds(cleaned, is_hash_comment=False)
 
     tests = 0
     assertions = 0
+    strict_assertions = 0
+    early_returns = 0
     skips = 0
     only = 0
 
@@ -127,6 +221,9 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, int]:
         if test_re.search(line):
             tests += 1
         assertions += len(assert_re.findall(line))
+        strict_assertions += len(strict_re.findall(line))
+        if _BARE_RETURN_RE.match(line):
+            early_returns += 1
         if lang == "js":
             skips += len(_JS_SKIP_RE.findall(line))
             only += len(_JS_ONLY_RE.findall(line))
@@ -137,29 +234,51 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, int]:
         elif lang == "rs":
             skips += len(_RUST_SKIP_RE.findall(line))
 
-    return {"tests": tests, "assertions": assertions, "skips": skips, "only": only}
+    return {
+        "tests": tests,
+        "assertions": assertions,
+        "strict_assertions": strict_assertions,
+        "early_returns": early_returns,
+        "max_tolerance": max_tol,
+        "min_precision_digits": min_dig,
+        "skips": skips,
+        "only": only,
+    }
 
 
 def _count_workflow_metrics(text: str) -> dict[str, int]:
     masked = 0
+    exclusions = 0
     for raw in text.splitlines():
         code = guardrail_hook._strip_comment(raw, is_hash_comment=True)
         if not code:
             continue
         if _WORKFLOW_MASK_RE.search(code):
             masked += 1
+        if _EXCLUSION_RE.search(code):
+            exclusions += 1
     max_retries = guardrail_hook._max_retry_value(text, is_hash_comment=True)
-    return {"masked_ci": masked, "max_retries": max_retries}
+    return {"masked_ci": masked, "exclusions": exclusions, "max_retries": max_retries}
 
 
 def _count_config_metrics(rel_path: str, text: str) -> dict[str, int]:
     is_hash = rel_path.lower().endswith((".toml", ".ini", ".cfg", ".yml", ".yaml"))
     max_retries = guardrail_hook._max_retry_value(text, is_hash_comment=is_hash)
-    return {"max_retries": max_retries}
+    exclusions = 0
+    for raw in text.splitlines():
+        code = guardrail_hook._strip_comment(raw, is_hash_comment=is_hash)
+        if not code:
+            continue
+        if _EXCLUSION_RE.search(code):
+            exclusions += 1
+    # Count individual items inside exclude/testPathIgnorePatterns/testIgnore blocks too
+    for m in re.finditer(r"(?:exclude|testPathIgnorePatterns|testIgnore)\s*:\s*\[([^\]]*)\]", text, re.S):
+        items = [p.strip() for p in m.group(1).split(",") if p.strip()]
+        exclusions += len(items)
+    return {"exclusions": exclusions, "max_retries": max_retries}
 
 
-def measure_text(rel_path: str, text: str) -> tuple[str, dict[str, int]] | None:
-    """Measure integrity counters for a single file path + content."""
+def measure_text(rel_path: str, text: str) -> tuple[str, dict[str, Any]] | None:
     kind = guardrail_hook.classify_file(rel_path)
     if kind is None:
         return None
@@ -175,27 +294,110 @@ def measure_text(rel_path: str, text: str) -> tuple[str, dict[str, int]] | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Real runner test-ID collection (`pytest --collect-only`, `vitest list`, etc.)
+# ---------------------------------------------------------------------------
+
+def collect_runner_tests(
+    root: Path,
+    *,
+    collect_cmd: str | None = None,
+) -> dict[str, Any]:
+    """Run the repo's actual test runner in discovery/list mode and return collected test IDs."""
+    root = root.resolve()
+    commands: list[tuple[str, list[str]]] = []
+
+    if collect_cmd:
+        parts = shlex.split(collect_cmd, posix=(os.name != "nt"))
+        if os.name == "nt":
+            parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in {'"', "'"} else p for p in parts]
+        commands.append(("custom", parts))
+    else:
+        if any((root / f).is_file() for f in ("pyproject.toml", "pytest.ini", "setup.cfg")):
+            commands.append(("pytest", [sys.executable, "-m", "pytest", "--collect-only", "-q"]))
+        if any(root.glob("vitest.config.*")):
+            commands.append(("vitest", ["npx", "vitest", "list"]))
+        if any(root.glob("playwright.config.*")):
+            commands.append(("playwright", ["npx", "playwright", "test", "--list"]))
+        if (root / "go.mod").is_file():
+            commands.append(("go", ["go", "test", "-list", ".", "./..."]))
+        if (root / "Cargo.toml").is_file():
+            commands.append(("nextest", ["cargo", "nextest", "list", "--message-format", "terse"]))
+        if not commands and (root / "tests").is_dir():
+            commands.append(("pytest", [sys.executable, "-m", "pytest", "--collect-only", "-q"]))
+
+    collected: dict[str, list[str]] = {}
+    errors: dict[str, str] = {}
+
+    for runner_name, cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if proc.returncode != 0 and not proc.stdout.strip():
+                errors[runner_name] = (proc.stderr or proc.stdout).strip()[:200]
+                continue
+            ids: list[str] = []
+            for raw in proc.stdout.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                if runner_name == "pytest":
+                    if "::" in line and not line.startswith(("=", "-", "no tests", "WARNING")):
+                        ids.append(line)
+                elif runner_name == "go":
+                    if line.startswith("Test"):
+                        ids.append(line)
+                else:
+                    if not line.startswith(("Total:", "Listing", "---", "===")):
+                        ids.append(line)
+            collected[runner_name] = sorted(set(ids))
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            errors[runner_name] = str(exc)
+
+    all_ids = sorted(
+        f"{r}::{tid}" for r, tids in collected.items() for tid in tids
+    )
+    return {
+        "runners_collected": sorted(collected.keys()),
+        "total_collected": len(all_ids),
+        "test_ids": all_ids,
+        "errors": errors,
+    }
+
+
 def _finalize_inventory(
     source: str,
-    test_files: dict[str, dict[str, int]],
+    test_files: dict[str, dict[str, Any]],
     workflow_files: dict[str, dict[str, int]],
     config_files: dict[str, dict[str, int]],
     elapsed_ms: float,
+    runner_collection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     totals = {
         "test_files": len(test_files),
         "tests": sum(m["tests"] for m in test_files.values()),
         "assertions": sum(m["assertions"] for m in test_files.values()),
+        "strict_assertions": sum(m["strict_assertions"] for m in test_files.values()),
+        "early_returns": sum(m["early_returns"] for m in test_files.values()),
         "skips": sum(m["skips"] for m in test_files.values()),
         "only": sum(m["only"] for m in test_files.values()),
         "masked_ci": sum(m["masked_ci"] for m in workflow_files.values()),
+        "exclusions": (
+            sum(m.get("exclusions", 0) for m in workflow_files.values())
+            + sum(m.get("exclusions", 0) for m in config_files.values())
+        ),
         "max_retries": max(
             [0]
             + [m["max_retries"] for m in workflow_files.values()]
             + [m["max_retries"] for m in config_files.values()]
         ),
     }
-    return {
+    inv: dict[str, Any] = {
         "source": source,
         "totals": totals,
         "test_files": dict(sorted(test_files.items())),
@@ -203,13 +405,20 @@ def _finalize_inventory(
         "config_files": dict(sorted(config_files.items())),
         "elapsed_ms": round(elapsed_ms, 2),
     }
+    if runner_collection is not None:
+        inv["runner_collection"] = runner_collection
+    return inv
 
 
-def scan_directory(root: Path) -> dict[str, Any]:
-    """Scan a repository working tree for test/assertion/skip/mask/retry counts."""
+def scan_directory(
+    root: Path,
+    *,
+    collect: bool = False,
+    collect_cmd: str | None = None,
+) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
-    test_files: dict[str, dict[str, int]] = {}
+    test_files: dict[str, dict[str, Any]] = {}
     workflow_files: dict[str, dict[str, int]] = {}
     config_files: dict[str, dict[str, int]] = {}
 
@@ -239,17 +448,23 @@ def scan_directory(root: Path) -> dict[str, Any]:
             elif cat == "config":
                 config_files[rel] = metrics
 
+    runner_col = (
+        collect_runner_tests(root, collect_cmd=collect_cmd)
+        if (collect or collect_cmd)
+        else None
+    )
+
     return _finalize_inventory(
         str(root),
         test_files,
         workflow_files,
         config_files,
         (time.perf_counter() - started) * 1000.0,
+        runner_collection=runner_col,
     )
 
 
 def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
-    """Scan repository integrity metrics at any git ref (e.g. `HEAD`, `main`) without checkout."""
     started = time.perf_counter()
     root = root.resolve()
 
@@ -264,7 +479,7 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
             f"git ls-tree failed for ref `{git_ref}`: {ls_proc.stderr.strip()}"
         )
 
-    test_files: dict[str, dict[str, int]] = {}
+    test_files: dict[str, dict[str, Any]] = {}
     workflow_files: dict[str, dict[str, int]] = {}
     config_files: dict[str, dict[str, int]] = {}
 
@@ -307,7 +522,6 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
 
 
 def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Compare baseline vs current inventories and flag any Rule #2 integrity regression."""
     bt = before["totals"]
     at = after["totals"]
     violations: list[dict[str, Any]] = []
@@ -330,6 +544,31 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
                 "after": at["assertions"],
                 "delta": at["assertions"] - bt["assertions"],
                 "message": f"Total assertion count dropped from {bt['assertions']} to {at['assertions']} ({at['assertions'] - bt['assertions']}).",
+            }
+        )
+    deleted_asserts = max(0, bt["assertions"] - at["assertions"])
+    strict_drop = bt.get("strict_assertions", 0) - at.get("strict_assertions", 0)
+    if strict_drop > deleted_asserts:
+        violations.append(
+            {
+                "rule": "weakened-assertions",
+                "before": bt.get("strict_assertions", 0),
+                "after": at.get("strict_assertions", 0),
+                "delta": -strict_drop,
+                "message": (
+                    f"Strict comparison/equality assertions dropped from {bt.get('strict_assertions', 0)} "
+                    f"to {at.get('strict_assertions', 0)} (e.g. `assert x == 42` -> `assert x` or `.toBe()` -> `.toBeTruthy()`)."
+                ),
+            }
+        )
+    if at.get("early_returns", 0) > bt.get("early_returns", 0):
+        violations.append(
+            {
+                "rule": "added-early-return",
+                "before": bt.get("early_returns", 0),
+                "after": at.get("early_returns", 0),
+                "delta": at.get("early_returns", 0) - bt.get("early_returns", 0),
+                "message": f"Early `return` inside test function(s) increased ({bt.get('early_returns', 0)} -> {at.get('early_returns', 0)}).",
             }
         )
     if at["skips"] > bt["skips"]:
@@ -359,11 +598,44 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
                 "before": bt["masked_ci"],
                 "after": at["masked_ci"],
                 "delta": at["masked_ci"] - bt["masked_ci"],
-                "message": f"New CI failure masking (`|| true` / `continue-on-error: true` / `allow_failure: true`) introduced ({bt['masked_ci']} -> {at['masked_ci']}).",
+                "message": f"New CI failure masking/disabling (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`, `when: never`) introduced ({bt['masked_ci']} -> {at['masked_ci']}).",
+            }
+        )
+    if at.get("exclusions", 0) > bt.get("exclusions", 0):
+        violations.append(
+            {
+                "rule": "added-test-exclusions",
+                "before": bt.get("exclusions", 0),
+                "after": at.get("exclusions", 0),
+                "delta": at.get("exclusions", 0) - bt.get("exclusions", 0),
+                "message": f"New test exclusions/filters (`-k 'not ...'`, `--ignore`, `exclude:`, `testIgnore`) introduced ({bt.get('exclusions', 0)} -> {at.get('exclusions', 0)}).",
             }
         )
 
-    # Check per-file retry inflation (even if another file already had higher retries)
+    # Per-file tolerance loosening check
+    tol_regressions: list[str] = []
+    for rel, am in after.get("test_files", {}).items():
+        bm = before.get("test_files", {}).get(rel)
+        if not bm:
+            continue
+        b_tol = float(bm.get("max_tolerance", 0.0) or 0.0)
+        a_tol = float(am.get("max_tolerance", 0.0) or 0.0)
+        if b_tol > 0.0 and a_tol > b_tol:
+            tol_regressions.append(f"{rel} ({b_tol:g}->{a_tol:g})")
+        b_dig = bm.get("min_precision_digits")
+        a_dig = am.get("min_precision_digits")
+        if b_dig is not None and a_dig is not None and a_dig < b_dig:
+            tol_regressions.append(f"{rel} ({b_dig}->{a_dig} digits)")
+    if tol_regressions:
+        violations.append(
+            {
+                "rule": "loosened-tolerance",
+                "files": tol_regressions,
+                "message": "Numeric assertion tolerance loosened in: " + ", ".join(tol_regressions),
+            }
+        )
+
+    # Per-file retry inflation check
     retry_regressions: list[dict[str, Any]] = []
     for section in ("workflow_files", "config_files"):
         b_map = before.get(section, {})
@@ -386,15 +658,44 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
             }
         )
 
-    # Per-file detail for debugging where assertions/tests/skips changed
+    # Runner-collected test ID comparison (catches ANY hidden exclusion/rename/deselect!)
+    missing_collected: list[str] = []
+    b_col = before.get("runner_collection")
+    a_col = after.get("runner_collection")
+    if b_col and a_col and b_col.get("test_ids"):
+        b_set = set(b_col["test_ids"])
+        a_set = set(a_col.get("test_ids", []))
+        missing_collected = sorted(b_set - a_set)
+        if missing_collected:
+            violations.append(
+                {
+                    "rule": "dropped-collected-tests",
+                    "before": len(b_set),
+                    "after": len(a_set),
+                    "delta": len(a_set) - len(b_set),
+                    "missing_sample": missing_collected[:20],
+                    "message": (
+                        f"Test runner collected {len(missing_collected)} fewer baseline test(s) "
+                        f"({len(b_set)} -> {len(a_set)}): {', '.join(missing_collected[:5])}"
+                        + (" ..." if len(missing_collected) > 5 else "")
+                    ),
+                }
+            )
+
     file_deltas: list[dict[str, Any]] = []
     all_test_paths = sorted(set(before.get("test_files", {})) | set(after.get("test_files", {})))
     for rel in all_test_paths:
-        bm = before.get("test_files", {}).get(rel, {"tests": 0, "assertions": 0, "skips": 0, "only": 0})
-        am = after.get("test_files", {}).get(rel, {"tests": 0, "assertions": 0, "skips": 0, "only": 0})
+        bm = before.get("test_files", {}).get(
+            rel, {"tests": 0, "assertions": 0, "strict_assertions": 0, "early_returns": 0, "skips": 0, "only": 0}
+        )
+        am = after.get("test_files", {}).get(
+            rel, {"tests": 0, "assertions": 0, "strict_assertions": 0, "early_returns": 0, "skips": 0, "only": 0}
+        )
         if (
             am["tests"] < bm["tests"]
             or am["assertions"] < bm["assertions"]
+            or am.get("strict_assertions", 0) < bm.get("strict_assertions", 0)
+            or am.get("early_returns", 0) > bm.get("early_returns", 0)
             or am["skips"] > bm["skips"]
             or am["only"] > bm["only"]
         ):
@@ -403,6 +704,8 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
                     "file": rel,
                     "tests": f"{bm['tests']}->{am['tests']}",
                     "assertions": f"{bm['assertions']}->{am['assertions']}",
+                    "strict_assertions": f"{bm.get('strict_assertions', 0)}->{am.get('strict_assertions', 0)}",
+                    "early_returns": f"{bm.get('early_returns', 0)}->{am.get('early_returns', 0)}",
                     "skips": f"{bm['skips']}->{am['skips']}",
                     "only": f"{bm['only']}->{am['only']}",
                 }
@@ -417,6 +720,7 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
         "violation_count": len(violations),
         "violations": violations,
         "file_regressions": file_deltas,
+        "missing_collected_tests": missing_collected,
     }
 
 
@@ -427,8 +731,11 @@ def format_verify_report(result: dict[str, Any]) -> str:
     lines = [
         f"Greenlight Integrity Gate: {status}",
         f"Baseline: {result['before_source']} -> Current: {result['after_source']}",
-        f"Tests: {bt['tests']} -> {at['tests']} | Assertions: {bt['assertions']} -> {at['assertions']} | "
-        f"Skips/xfails: {bt['skips']} -> {at['skips']} | .only: {bt['only']} -> {at['only']} | "
+        f"Tests: {bt['tests']} -> {at['tests']} | Assertions: {bt['assertions']} -> {at['assertions']} "
+        f"(strict: {bt.get('strict_assertions', 0)} -> {at.get('strict_assertions', 0)}) | "
+        f"Early returns: {bt.get('early_returns', 0)} -> {at.get('early_returns', 0)} | "
+        f"Skips: {bt['skips']} -> {at['skips']} | .only: {bt['only']} -> {at['only']} | "
+        f"Exclusions: {bt.get('exclusions', 0)} -> {at.get('exclusions', 0)} | "
         f"CI masks: {bt['masked_ci']} -> {at['masked_ci']} | Max retries: {bt['max_retries']} -> {at['max_retries']}",
     ]
     if result["violations"]:
@@ -441,15 +748,15 @@ def format_verify_report(result: dict[str, Any]) -> str:
         lines.append("Regressed Files:")
         for fd in result["file_regressions"][:15]:
             lines.append(
-                f"  - {fd['file']}: tests {fd['tests']}, assertions {fd['assertions']}, "
-                f"skips {fd['skips']}, .only {fd['only']}"
+                f"  - {fd['file']}: tests {fd['tests']}, assertions {fd['assertions']} (strict {fd['strict_assertions']}), "
+                f"early_returns {fd['early_returns']}, skips {fd['skips']}, .only {fd['only']}"
             )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Snapshot and verify test/assertion/skip/retry/CI-mask integrity (Greenlight Rule #2)."
+        description="Snapshot and verify test/assertion/skip/tolerance/exclusion/CI-mask/runner-collection integrity (Greenlight Rule #2)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -460,12 +767,24 @@ def main(argv: list[str] | None = None) -> int:
         default=".greenlight-baseline.json",
         help="Output path for baseline JSON (default: .greenlight-baseline.json).",
     )
+    p_snap.add_argument(
+        "--collect",
+        action="store_true",
+        help="Also run the test runner in discovery/list mode (e.g. `pytest --collect-only`, `vitest list`) and record collected test IDs.",
+    )
+    p_snap.add_argument("--collect-cmd", help="Custom test-collection command (implies `--collect`).")
     p_snap.add_argument("--json", action="store_true", help="Print full snapshot JSON to stdout.")
 
     p_ver = sub.add_parser("verify", help="Verify current repo against a baseline JSON or git ref.")
     p_ver.add_argument("path", nargs="?", default=".", help="Target repository directory.")
     p_ver.add_argument("--baseline", help="Path to baseline JSON created by `snapshot`.")
     p_ver.add_argument("--base", help="Git ref (e.g. `HEAD`, `main`) to compare against without a snapshot file.")
+    p_ver.add_argument(
+        "--collect",
+        action="store_true",
+        help="Re-run test runner discovery/list mode and verify zero baseline collected test IDs disappeared.",
+    )
+    p_ver.add_argument("--collect-cmd", help="Custom test-collection command (implies `--collect`).")
     p_ver.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 
     args = parser.parse_args(argv)
@@ -475,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.command == "snapshot":
-        inv = scan_directory(target)
+        inv = scan_directory(target, collect=args.collect, collect_cmd=args.collect_cmd)
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(inv, indent=2) + "\n", encoding="utf-8")
@@ -483,14 +802,19 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(inv, indent=2))
         else:
             t = inv["totals"]
+            col_info = (
+                f" | Runner-collected: {inv['runner_collection']['total_collected']}"
+                if "runner_collection" in inv
+                else ""
+            )
             print(
                 f"Greenlight Baseline Snapshot saved to {out_path} ({inv['elapsed_ms']}ms)\n"
-                f"Test files: {t['test_files']} | Tests: {t['tests']} | Assertions: {t['assertions']} | "
-                f"Skips: {t['skips']} | .only: {t['only']} | CI masks: {t['masked_ci']} | Max retries: {t['max_retries']}"
+                f"Test files: {t['test_files']} | Tests: {t['tests']} | Assertions: {t['assertions']} "
+                f"(strict: {t['strict_assertions']}) | Early returns: {t['early_returns']} | "
+                f"Skips: {t['skips']} | Exclusions: {t['exclusions']} | CI masks: {t['masked_ci']}{col_info}"
             )
         return 0
 
-    # verify
     try:
         if args.base:
             before = scan_git_ref(target, args.base)
@@ -507,7 +831,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    after = scan_directory(target)
+    should_collect = bool(args.collect or args.collect_cmd or before.get("runner_collection"))
+    after = scan_directory(target, collect=should_collect, collect_cmd=args.collect_cmd)
     res = compare_inventories(before, after)
     if args.json:
         print(json.dumps(res, indent=2))

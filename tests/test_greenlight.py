@@ -1247,7 +1247,7 @@ on:
   pull_request:
   merge_group:
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
   changes:
@@ -1751,6 +1751,351 @@ class CalibratedScorecardTests(unittest.TestCase):
         sc = greenlight.compute_scorecard(ci_data, test_data)
         self.assertGreaterEqual(sc["score"], 90)
         self.assertEqual(sc["grade"], "A")
+
+
+class V210RootCauseRegressionTests(unittest.TestCase):
+    def test_audit_ci_word_boundaries_outputs_merge_group_cache_cron_and_gitlab_includes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            act_dir = root / ".github" / "actions" / "setup-rust"
+            act_dir.mkdir(parents=True)
+
+            # Local composite action providing cache
+            (act_dir / "action.yml").write_text(
+                "name: Setup Rust\nruns:\n  using: composite\n  steps:\n"
+                "    - uses: Swatinem/rust-cache@v2\n",
+                encoding="utf-8",
+            )
+
+            # 1. `build-info` ("ui" inside "build"!) + needs.build-info.outputs.* + unique merge_group ref + cache-base input
+            (wf_dir / "ci.yml").write_text(
+                """\
+name: CI
+on:
+  pull_request:
+  merge_group:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+  build-info:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.info.outputs.matrix }}
+    steps:
+      - id: info
+        run: echo "matrix=[1,2]" >> $GITHUB_OUTPUT
+  backend-tests:
+    needs: [build-info]
+    if: ${{ needs.build-info.outputs.matrix != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+  rust-cached-via-input:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: moonrepo/setup-rust@v1
+        with:
+          cache-base: main
+      - run: cargo test
+  rust-cached-via-composite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - run: cargo test
+""",
+                encoding="utf-8",
+            )
+
+            # 2. Schedule-only cron workflow should NOT trigger PR-only alerts
+            (wf_dir / "nightly.yml").write_text(
+                """\
+name: Nightly
+on:
+  schedule:
+    - cron: "0 2 * * *"
+jobs:
+  nightly-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pytest
+""",
+                encoding="utf-8",
+            )
+
+            # 3. GitLab CI with local `include:` + `extends:` template inheritance + opaque template include
+            gl_dir = root / ".gitlab" / "ci"
+            gl_dir.mkdir(parents=True)
+            (root / ".gitlab-ci.yml").write_text(
+                """\
+default:
+  interruptible: true
+  timeout: 20m
+
+stages: [build, test]
+
+include:
+  - local: .gitlab/ci/templates.yml
+  - local: .gitlab/ci/jobs.yml
+  - template: Security/SAST.gitlab-ci.yml
+""",
+                encoding="utf-8",
+            )
+            (gl_dir / "templates.yml").write_text(
+                """\
+.cached-py:
+  cache:
+    key:
+      files: [uv.lock]
+    paths: [.uv-cache]
+""",
+                encoding="utf-8",
+            )
+            (gl_dir / "jobs.yml").write_text(
+                """\
+unit-py:
+  stage: test
+  extends: .cached-py
+  script:
+    - pip install -r requirements.txt
+    - pytest || true
+""",
+                encoding="utf-8",
+            )
+
+            data = audit_ci.audit_repo(root)
+            rules_by_file = {(f["file"], f["rule"]) for f in data["findings"]}
+            # Zero false positives on GHA
+            self.assertNotIn((".github/workflows/ci.yml", "serial-needs-build-blocks-core"), rules_by_file)
+            self.assertNotIn((".github/workflows/ci.yml", "merge-group-cancel-in-progress"), rules_by_file)
+            self.assertNotIn((".github/workflows/ci.yml", "missing-rust-cache"), rules_by_file)
+            self.assertNotIn((".github/workflows/nightly.yml", "missing-concurrency"), rules_by_file)
+            self.assertNotIn((".github/workflows/nightly.yml", "missing-timeout-minutes"), rules_by_file)
+            # GitLab CI resolved local includes, inherited cache from .cached-py, caught || true in jobs.yml, and tracked opaque include
+            self.assertIn(".gitlab/ci/jobs.yml", data["gitlab_ci_scanned"])
+            self.assertEqual(data["gitlab_opaque_includes"], 1)
+            self.assertNotIn((".gitlab/ci/jobs.yml", "gitlab-missing-cache"), rules_by_file)
+            self.assertIn((".gitlab/ci/jobs.yml", "ci-masked-failure"), rules_by_file)
+
+    def test_ci_history_reruns_version_matrix_and_workflow_isolation(self) -> None:
+        # 10 runs on ci.yml (4 with run_attempt=2 -> 40% flake rate!), plus 2 runs on docs.yml with a fast "test" job
+        runs = []
+        jobs_by_run: dict[str, list[dict[str, object]]] = {}
+        for i in range(1, 11):
+            is_rerun = i <= 4
+            rid = 200 + i
+            runs.append(
+                {
+                    "id": rid,
+                    "name": "CI",
+                    "path": ".github/workflows/ci.yml",
+                    "head_sha": f"sha{i}",
+                    "run_attempt": 2 if is_rerun else 1,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "run_started_at": "2026-12-01T10:00:05Z",
+                    "updated_at": "2026-12-01T10:15:05Z",
+                }
+            )
+            jlist: list[dict[str, object]] = [
+                # Node 18/20/22 version matrix — MUST NOT be flagged as shards!
+                {
+                    "name": "test (18)",
+                    "run_attempt": 2 if is_rerun else 1,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:00:05Z",
+                    "started_at": "2026-12-01T10:00:05Z",
+                    "completed_at": "2026-12-01T10:05:05Z",
+                    "steps": [],
+                },
+                {
+                    "name": "test (20)",
+                    "run_attempt": 2 if is_rerun else 1,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:00:05Z",
+                    "started_at": "2026-12-01T10:00:05Z",
+                    "completed_at": "2026-12-01T10:10:05Z",
+                    "steps": [],
+                },
+                {
+                    "name": "test (22)",
+                    "run_attempt": 2 if is_rerun else 1,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:00:05Z",
+                    "started_at": "2026-12-01T10:00:05Z",
+                    "completed_at": "2026-12-01T10:15:05Z",
+                    "steps": [],
+                },
+            ]
+            if is_rerun:
+                # Failed attempt 1 returned by filter=all
+                jlist.append(
+                    {
+                        "name": "test (22)",
+                        "run_attempt": 1,
+                        "conclusion": "failure",
+                        "created_at": "2026-12-01T09:50:00Z",
+                        "started_at": "2026-12-01T09:50:00Z",
+                        "completed_at": "2026-12-01T09:53:00Z",
+                        "steps": [],
+                    }
+                )
+            jobs_by_run[str(rid)] = jlist
+
+        # Different workflow `docs.yml` with a 1-minute `test` job that must NOT pollute ci.yml!
+        for j in range(1, 3):
+            rid = 500 + j
+            runs.append(
+                {
+                    "id": rid,
+                    "name": "Docs",
+                    "path": ".github/workflows/docs.yml",
+                    "head_sha": f"doc{j}",
+                    "run_attempt": 1,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "run_started_at": "2026-12-01T10:00:00Z",
+                    "updated_at": "2026-12-01T10:01:00Z",
+                }
+            )
+            jobs_by_run[str(rid)] = [
+                {
+                    "name": "test",
+                    "run_attempt": 1,
+                    "conclusion": "success",
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "started_at": "2026-12-01T10:00:00Z",
+                    "completed_at": "2026-12-01T10:01:00Z",
+                    "steps": [],
+                }
+            ]
+
+        analysis = ci_history.analyze_history({"repo": "acme/demo", "runs": runs, "jobs_by_run": jobs_by_run})
+        # 1. Isolated strictly to ci.yml (10 runs, docs.yml listed in other_workflows)
+        self.assertEqual(analysis["workflow"], "ci.yml")
+        self.assertEqual(analysis["runs_analyzed"], 10)
+        self.assertEqual(analysis["other_workflows_in_snapshot"], ["docs.yml"])
+        self.assertEqual(analysis["wall_time"]["p50_s"], 900.0)
+        # 2. Flakiness: 4/10 runs rerun to green -> 40.0% and 12.0m wasted from attempt 1 failures!
+        self.assertEqual(analysis["flakiness"]["flaky_commits"], 4)
+        self.assertEqual(analysis["flakiness"]["rerun_to_green_runs"], 4)
+        self.assertEqual(analysis["flakiness"]["flake_rate_pct"], 40.0)
+        self.assertEqual(analysis["flakiness"]["wasted_minutes"], 12.0)
+        # 3. Node 18/20/22 MUST NOT be misclassified as shards!
+        self.assertEqual(analysis["shard_imbalance"], [])
+
+    def test_verify_integrity_and_hook_catch_all_advanced_cheats_and_runner_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "web").mkdir()
+            (root / ".github" / "workflows").mkdir(parents=True)
+
+            (root / "tests" / "test_rls.py").write_text(
+                "import pytest\n\n"
+                "def test_rls_isolation():\n"
+                "    assert total() == 42\n"
+                "    assert score() == pytest.approx(1.0, abs=1e-6)\n",
+                encoding="utf-8",
+            )
+            (root / "vitest.config.ts").write_text(
+                "export default { test: { exclude: ['node_modules/**'] } };\n",
+                encoding="utf-8",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [pull_request]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: pytest\n",
+                encoding="utf-8",
+            )
+
+            # Hook catches early return, assertion weakening, tolerance loosening, -k 'not rls', Vitest exclude, and if: false
+            hook_attacks = [
+                ("tests/test_rls.py", "def test_rls():\n    assert x == 1\n", "def test_rls():\n    return\n    assert x == 1\n", "early return"),
+                ("tests/test_rls.py", "assert total() == 42", "assert total()", "weakened assertions"),
+                ("tests/test_rls.py", "assert x == pytest.approx(1.0, abs=1e-6)", "assert x == pytest.approx(1.0, abs=0.5)", "loosened tolerance"),
+                (".github/workflows/ci.yml", "- run: pytest", "- run: pytest -k 'not rls'", "test exclusion filter"),
+                (".github/workflows/ci.yml", "- run: pytest", "- if: false\n  run: pytest", "if: false"),
+                ("vitest.config.ts", "export default { test: {} };", "export default { test: { exclude: ['**/*.test.ts'] } };", "test exclusion config"),
+            ]
+            for fpath, old_s, new_s, expected in hook_attacks:
+                with self.subTest(file=fpath, expected=expected):
+                    payload = json.dumps(
+                        {"tool_name": "Edit", "tool_input": {"file_path": fpath, "old_string": old_s, "new_string": new_s}}
+                    )
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        guardrail_hook.main(payload)
+                    out = json.loads(buf.getvalue())
+                    self.assertIn(expected, out["hookSpecificOutput"]["additionalContext"])
+
+            # Snapshot with simulated runner collection (`--collect-cmd`)
+            snap = root / ".greenlight-baseline.json"
+            collect_before = f"{sys.executable} -c \"print('tests/test_rls.py::test_rls_isolation')\""
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_s = verify_integrity.main(
+                    ["snapshot", str(root), "--output", str(snap), "--collect-cmd", collect_before]
+                )
+            self.assertEqual(rc_s, 0)
+
+            # Now apply ALL 6 advanced cheats!
+            (root / "tests" / "test_rls.py").write_text(
+                "import pytest\n\n"
+                "def test_rls_isolation():\n"
+                "    return\n"
+                "    assert total()\n"
+                "    assert score() == pytest.approx(1.0, abs=0.5)\n",
+                encoding="utf-8",
+            )
+            (root / "vitest.config.ts").write_text(
+                "export default { test: { exclude: ['node_modules/**', '**/*.test.ts'] } };\n",
+                encoding="utf-8",
+            )
+            (root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [pull_request]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - if: false\n"
+                "        run: pytest -k 'not rls'\n",
+                encoding="utf-8",
+            )
+
+            collect_after = f"{sys.executable} -c \"print('')\""
+            buf_v = io.StringIO()
+            with redirect_stdout(buf_v):
+                rc_v = verify_integrity.main(
+                    ["verify", str(root), "--baseline", str(snap), "--collect-cmd", collect_after, "--json"]
+                )
+            self.assertEqual(rc_v, 1)
+            report = json.loads(buf_v.getvalue())
+            viol_rules = {v["rule"] for v in report["violations"]}
+            expected_viols = {
+                "weakened-assertions",
+                "added-early-return",
+                "loosened-tolerance",
+                "added-ci-failure-masking",
+                "added-test-exclusions",
+                "dropped-collected-tests",
+            }
+            self.assertTrue(
+                expected_viols.issubset(viol_rules),
+                f"Missing violations: {expected_viols - viol_rules}",
+            )
 
 
 if __name__ == "__main__":

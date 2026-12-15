@@ -20,27 +20,29 @@ why setup takes 50% of every job.
 
 greenlight measures **real CI runs** (`ci_history.py`) alongside all five static
 layers — harness, database, hot code, scheduling/affected-tests, CI & Dockerfiles
-— hands you **one plan ranked by minutes saved per PR** before editing a file,
-and proves mathematically (`verify_integrity.py`) that zero tests or assertions
-were dropped when it finishes.
+— hands you **one plan separating measured CI telemetry from static estimates**
+before editing a file, and runs structural + runner-collection integrity checks
+(`verify_integrity.py`) to catch deleted tests, weakened assertions, skips,
+exclusions, or inflated retries when it finishes.
 
-## Reproducible Public Benchmarks
+## Reproducible Public Holdout Benchmark
 
-Run `python scripts/greenlight.py <repo>` on any public repository below to reproduce
-these exact results (zero external dependencies, Python 3.10+ stdlib only):
+Run `python scripts/greenlight.py <repo>` on this fixed holdout set of 10 large
+public repositories (347 workflows total, **zero repo-specific exceptions** in
+`audit_ci.py`, zero external dependencies, Python 3.10+ stdlib only):
 
-| Public Repo | Workflows | Scan Time | Grade (Score) | High-Signal Findings Surfaced |
+| Public Holdout Repo | Workflows | Scan Time | Grade (Score) | High-Signal Findings Surfaced |
 | :-- | --: | --: | :-- | :-- |
-| [`vitejs/vite`](https://github.com/vitejs/vite) | 13 | 20ms | **A (100/100)** | 0 findings |
-| [`pallets/flask`](https://github.com/pallets/flask) | 5 | 5ms | **A (100/100)** | 0 findings |
-| [`vitest-dev/vitest`](https://github.com/vitest-dev/vitest) | 15 | 26ms | **A (98/100)** | 1× `missing-timeout-minutes` |
-| [`tokio-rs/tokio`](https://github.com/tokio-rs/tokio) | 7 | 34ms | **B (88/100)** | 25× `missing-timeout-minutes`, 2× `missing-paths-filter` |
-| [`astral-sh/ruff`](https://github.com/astral-sh/ruff) | 30 | 150ms | **B (85/100)** | 1× `missing-concurrency`, 1× `missing-paths-filter` |
-| [`fastapi/fastapi`](https://github.com/fastapi/fastapi) | 18 | 27ms | **C (73/100)** | 4× `missing-concurrency`, 1× uncached `pip install` |
-| [`vercel/next.js`](https://github.com/vercel/next.js) | 31 | 100ms | **C (70/100)** | 1× `serial-needs` (`test-bench` → `build-next`), 2× `missing-node-cache`, 1× `go-cache-disabled` |
-| [`django/django`](https://github.com/django/django) | 18 | 31ms | **D (57/100)** | 6× `pip-without-uv-or-cache`, 5× `postgres-without-tmpfs`, 1× `ci-masked-failure` |
-| [`pydantic/pydantic`](https://github.com/pydantic/pydantic) | 10 | 57ms | **D (54/100)** | 26× `missing-timeout-minutes`, 5× `pip`, 2× `missing-paths-filter`, 1× `missing-concurrency`, 1× `postgres-without-tmpfs` |
-| [`microsoft/playwright`](https://github.com/microsoft/playwright) | 28 | 56ms | **F (33/100)** | 11× `missing-node-cache`, 4× `missing-concurrency`, 5× `missing-timeout-minutes` |
+| [`withastro/astro`](https://github.com/withastro/astro) | 24 | 35ms | **B (82/100)** | 1× `missing-concurrency`, 1× `merge-group-paths-filter-guard`, 1× `missing-timeout-minutes` |
+| [`facebook/react`](https://github.com/facebook/react) | 26 | 67ms | **B (81/100)** | 3× `missing-timeout-minutes`, 2× `playwright-in-non-web-job` |
+| [`prisma/prisma`](https://github.com/prisma/prisma) | 18 | 48ms | **B (76/100)** | 12× `missing-timeout-minutes`, 3× `postgres-without-tmpfs`, 1× `missing-concurrency` |
+| [`astral-sh/uv`](https://github.com/astral-sh/uv) | 57 | 273ms | **B (75/100)** | 1× `missing-concurrency`, 1× `missing-cancel-in-progress`, 1× `missing-paths-filter` |
+| [`prometheus/prometheus`](https://github.com/prometheus/prometheus) | 15 | 26ms | **C (73/100)** | 6× `missing-timeout-minutes`, 2× `go-cache-disabled`, 1× `missing-concurrency`, 1× `missing-paths-filter` |
+| [`supabase/supabase`](https://github.com/supabase/supabase) | 62 | 89ms | **C (70/100)** | 1× `playwright-in-non-web-job`, 1× `missing-concurrency`, 1× `missing-node-cache`, 1× `missing-timeout-minutes` |
+| [`apache/airflow`](https://github.com/apache/airflow) | 70 | 428ms | **C (67/100)** | 2× `ci-masked-failure`, 2× `go-cache-disabled`, 1× `missing-paths-filter` (0 broken `needs:` alerts) |
+| [`biomejs/biome`](https://github.com/biomejs/biome) | 28 | 70ms | **C (65/100)** | 7× `missing-timeout-minutes`, 3× `missing-concurrency`, 1× `ci-masked-failure` (0 false Rust-cache or `merge_group` alerts) |
+| [`getsentry/sentry`](https://github.com/getsentry/sentry) | 39 | 85ms | **C (62/100)** | 2× `ci-masked-failure`, 2× `missing-timeout-minutes`, 1× `missing-concurrency`, 1× `missing-paths-filter` |
+| [`caddyserver/caddy`](https://github.com/caddyserver/caddy) | 8 | 30ms | **C (60/100)** | 3× `missing-concurrency`, 3× `missing-timeout-minutes`, 1× `ci-masked-failure`, 1× `missing-go-cache` |
 
 You can also run live telemetry against any public repo right now:
 
@@ -156,18 +158,18 @@ first, then returns one complete plan before any edit.
 Python standard library only. Windows, macOS and Linux. Run everything in one command, or run each check on its own.
 
 - [`scripts/greenlight.py`](scripts/greenlight.py) runs stack detection, CI/Dockerfile audit, static test audit, and optional live CI history (`--with-history` / `--history-json`) in a single pass with a calibrated `A–F` scorecard (per-rule diminishing returns + estimated minutes saved/PR). Supports `--json` and `--strict`.
-- [`scripts/ci_history.py`](scripts/ci_history.py) pulls real GitHub Actions runs, jobs, and step timings (via `gh api`, `GITHUB_TOKEN`, or offline `--from-json`) to compute the **real `needs:` DAG critical path (p50/p95)**, queue wait time, setup% vs test% per job, matrix shard max/min skew, flaky commits (same SHA failing then passing), and cancelled runner-minutes wasted. Also includes `--compare before.json after.json` for automated Before → After proof tables and `--generate-durations` to build `.ci/durations.json` straight from local or `main` JUnit XML artifacts with LPT shard simulation.
-- [`scripts/verify_integrity.py`](scripts/verify_integrity.py) enforces Greenlight Rule #2 mathematically: snapshots test counts, assertion counts, skips/xfails/ignores, `.only` filters, CI failure masking (`|| true`, `continue-on-error: true`, `allow_failure: true`), and max retry configs — and fails with exit code `1` if any regression appears (`snapshot` + `verify`, or zero-setup `verify --base main`).
-- [`scripts/audit_ci.py`](scripts/audit_ci.py) scans `.github/workflows/*.yml` (following local reusable workflows, respecting `setup-uv@v5+` auto-caching and `merge_group`), `.gitlab-ci.yml`, and `Dockerfile*` (layer ordering `COPY . .` before deps, BuildKit cache mounts, `.dockerignore`), flagging serial `needs:`, missing `concurrency`/`interruptible`, missing `timeout-minutes`, masked test failures, EOL actions, disk-backed Postgres, `CARGO_INCREMENTAL=1` + `sccache`, and Go `-count=1`.
+- [`scripts/ci_history.py`](scripts/ci_history.py) pulls real GitHub Actions runs, **all job attempts (`filter=all`)**, and step timings isolated to a single workflow (never mixing jobs across workflows) to compute the **real `needs:` DAG critical path (p50/p95)**, queue wait time, setup% vs test% per job, strict matrix shard max/min skew (never confusing Node/Python version matrices with shards), flaky reruns (`filter=all` + `run_attempt > 1` + same-SHA reruns), and cancelled runner-minutes wasted. Explicitly labels **measured** telemetry sinks separately from **heuristic** static estimates. Also includes `--compare before.json after.json` and `--generate-durations` to build `.ci/durations.json` straight from local or `main` JUnit XML artifacts.
+- [`scripts/verify_integrity.py`](scripts/verify_integrity.py) guards Greenlight Rule #2 with **two layers**: (1) real test-runner collection (`--collect` via `pytest --collect-only`, `vitest list`, `playwright test --list`, `go test -list`, `cargo nextest list`) verifying zero baseline test IDs disappeared, and (2) structural AST/config checks catching deleted tests/assertions, weakened comparisons (`assert x == 42` → `assert x`), early `return`s inside test functions, loosened numeric tolerances (`1e-6` → `0.5`), skips/xfails/ignores, `.only` filters, test exclusions (`-k 'not ...'`, `exclude:`, `testIgnore`), CI masking/disabling (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`), and inflated retries.
+- [`scripts/audit_ci.py`](scripts/audit_ci.py) scans `.github/workflows/*.yml` (following local reusable workflows & composite actions, verifying `needs.<id>.outputs`/artifact dependencies before flagging `needs:`, evaluating `merge_group` `concurrency.group` uniqueness, respecting `setup-uv@v5+` auto-caching and general cache inputs), `.gitlab-ci.yml` (recursively resolving local `include:` and `extends:` templates), and `Dockerfile*` (layer ordering `COPY . .` before deps, BuildKit cache mounts, `.dockerignore`).
 - [`scripts/detect_stack.py`](scripts/detect_stack.py) detects stacks, DBs, runners, GitHub Actions, GitLab CI, Dockerfiles, and prints exact **baseline**, **deep profile**, and **affected-only PR** commands (`pytest --testmon`, `vitest --changed`, `turbo --affected`, `nx affected`, `cargo nextest -E 'rdeps(...)'`).
 - [`scripts/audit_tests.py`](scripts/audit_tests.py) scans test files across Python, TypeScript/JS, Go, Java and Rust for fixed sleeps, cold subprocess and per-test browser launches, `autouse` `mktemp` storms, uncached YAML loads in loops, brittle magic counts (`>= 5`), skipped tests, `@DirtiesContext`, Django flush cache traps, and Go `t.Setenv` + `t.Parallel`, plus a Vitest `isolate: false` partition map.
 
-### Real Anti-Cheat Guardrail (Hook + Verifier)
+### Real Anti-Cheat Guardrail (Hook + Runner-Collection Verifier)
 
-Greenlight enforces Rule #2 ("zero deleted assertions, zero skips, zero cheating") on **two** layers:
+Greenlight guards Rule #2 ("zero deleted assertions, zero skips, zero cheating") on **two** layers (honestly scoped: static + collection checks catch structural shortcuts and dropped tests, and should always be paired with real test execution and review):
 
-1. **Real-time `PostToolUse` hook ([`hooks/hooks.json`](hooks/hooks.json) + [`scripts/guardrail_hook.py`](scripts/guardrail_hook.py)):** Inspects edits to test files, CI workflows (`.github/workflows/*.yml`, `.gitlab-ci.yml`), and test runner configs (`playwright.config.*`, `vitest.config.*`, `jest.config.*`, `pytest.ini`, `pyproject.toml`, `nextest.toml`). Immediately flags **deleted assertions**, **deleted tests**, `@pytest.mark.xfail`/`skip`, `it.only`/`test.only`/`describe.only`/`fit`, `describe.skip`/`test.fixme`/`xit`, `@Disabled`/`@Ignore`, `#[ignore]`, `t.Skip*`, fixed sleeps, CI failure masking (`|| true`, `continue-on-error: true`, `allow_failure: true`), vacuous assertions (`assert True`), and inflated retry counts (`retries: 0 -> 3`, `--reruns`). Set `GREENLIGHT_GUARDRAIL_BLOCK=1` for hard blocking mode.
-2. **Baseline-vs-After verifier ([`scripts/verify_integrity.py`](scripts/verify_integrity.py)):** Counts every test function, assertion, skip/xfail, `.only`, CI failure mask, and retry setting across the repo before vs. after (or directly against `--base main`) and fails with exit code `1` on any regression.
+1. **Real-time `PostToolUse` hook ([`hooks/hooks.json`](hooks/hooks.json) + [`scripts/guardrail_hook.py`](scripts/guardrail_hook.py)):** Inspects edits to test files, CI workflows (`.github/workflows/*.yml`, `.gitlab-ci.yml`), and test runner configs (`playwright.config.*`, `vitest.config.*`, `jest.config.*`, `pytest.ini`, `pyproject.toml`, `nextest.toml`). Immediately flags **deleted assertions**, **weakened comparisons** (`assert x == 42` → `assert x`, `.toBe()` → `.toBeTruthy()`), **early `return`s inside tests**, **loosened tolerances** (`1e-6` → `0.5`), **deleted tests**, `@pytest.mark.xfail`/`skip`, `it.only`/`test.only`/`describe.only`/`fit`, `describe.skip`/`test.fixme`/`xit`, `@Disabled`/`@Ignore`, `#[ignore]`, `t.Skip*`, fixed sleeps, test exclusion flags/configs (`-k 'not ...'`, `exclude:`, `testIgnore`), CI masking/disabling (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`), vacuous assertions (`assert True`), and inflated retry counts (`retries: 0 -> 3`, `--reruns`). Set `GREENLIGHT_GUARDRAIL_BLOCK=1` for hard blocking mode.
+2. **Baseline-vs-After verifier ([`scripts/verify_integrity.py`](scripts/verify_integrity.py)):** Compares structural counts AND **actual runner-collected test IDs** (`--collect`: `pytest --collect-only`, `vitest list`, `playwright test --list`, `go test -list`, `cargo nextest list`) before vs. after (or structural diff against `--base main`) and exits `1` on any regression.
 
 ### Skills
 
@@ -193,7 +195,7 @@ Each `SKILL.md` is a short router (~110 lines). It loads only the playbooks that
 ## Rules the skills enforce
 
 1. **Measure before editing.** Live CI critical path (`ci_history.py`), baseline wall times, and real profiles for every layer.
-2. **Never delete, skip, mask, or soften an assertion.** Enforced in real time by `guardrail_hook.py` and verified mathematically by `verify_integrity.py`.
+2. **Never delete, skip, mask, or soften an assertion.** Guarded in real time by `guardrail_hook.py` and verified against runner collection + structural diffs by `verify_integrity.py --collect`.
 3. **Test-only speedups stay in tests.** `fsync=off`, `tmpfs`, fast password hashers, and `debug = 0` never reach production config.
 4. **Prove isolation.** Parallel and shuffled runs pass twice in a row (`pytest -n auto`, Vitest `--sequence.shuffle.files`, `go test -race -shuffle=on`, `cargo nextest`), with zero orphan processes.
 5. **Keep the escape hatches.** Tests that really check CLI stdout, a killed process, or a trigger edge case keep an explicit opt-in to the slow path.

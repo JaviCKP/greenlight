@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Zero-dependency GitHub Actions live telemetry, critical-path & JUnit durations tool for Greenlight.
 
-Pulls real GitHub Actions runs, jobs, and step timings (via `gh api`, GitHub REST API with
-GITHUB_TOKEN, or offline JSON snapshots) and calculates:
+Pulls real GitHub Actions runs, ALL job attempts (`filter=all`), and step timings
+(via `gh api`, GitHub REST API with GITHUB_TOKEN, or offline JSON snapshots) and calculates:
+  - Per-workflow isolated analysis (never mixes jobs across different workflows)
   - Real `needs:` DAG critical path with p50 / p95 wall durations
   - Queue wait time & per-job step breakdown (setup/prep vs build vs test vs teardown)
-  - Real matrix shard imbalance (slowest vs fastest shard, max/min ratio, straggler minutes)
-  - Flaky job detection (same commit failing then passing across reruns/attempts)
+  - Strict shard imbalance detection (never confuses Node 18/20/22 version matrices with shards)
+  - Real flaky run & job detection (reads `filter=all` attempts, `run_attempt > 1`, and same-SHA reruns)
   - Runner-minutes wasted on cancelled / superseded runs
-  - Impact-ranked findings ordered by estimated minutes saved per PR
+  - Clear separation of MEASURED telemetry sinks vs HEURISTIC static estimates
   - Before vs After proof table (`--compare before.json after.json`)
   - Automated `.ci/durations.json` generation from local or `main` JUnit XML artifacts
 
 Usage:
     python scripts/ci_history.py [path] [--repo owner/repo] [--workflow ci.yml] [--limit 20] [--json]
-    python scripts/ci_history.py --from-json snapshot.json [path] [--json]
+    python scripts/ci_history.py --from-json snapshot.json [path] [--workflow ci.yml] [--json]
     python scripts/ci_history.py --compare before.json after.json
     python scripts/ci_history.py --generate-durations --junit path/to/junit.xml --output .ci/durations.json [--shards 4]
 """
@@ -143,7 +144,7 @@ def _gh_api_get(endpoint: str, *, binary: bool = False) -> Any:
     url = endpoint if endpoint.startswith("http") else f"https://api.github.com/{endpoint.lstrip('/')}"
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "greenlight-ci-history/2.0",
+        "User-Agent": "greenlight-ci-history/2.1",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -178,7 +179,7 @@ def fetch_github_runs(
     limit: int = 20,
     max_jobs_runs: int = 15,
 ) -> dict[str, Any]:
-    """Fetch recent workflow runs and per-run job+step payloads from GitHub Actions API."""
+    """Fetch recent workflow runs and ALL attempts of jobs (`filter=all`) from GitHub Actions API."""
     per_page = max(1, min(100, limit))
     params = [f"per_page={per_page}"]
     if branch:
@@ -198,8 +199,9 @@ def fetch_github_runs(
         run_id = run.get("id")
         if run_id is None:
             continue
+        # filter=all returns jobs from EVERY run_attempt so reruns/flakes are visible!
         jobs_payload = _gh_api_get(
-            f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+            f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100"
         )
         jobs_by_run[str(run_id)] = list(jobs_payload.get("jobs", []))
 
@@ -214,7 +216,7 @@ def fetch_github_runs(
 
 
 # ---------------------------------------------------------------------------
-# Step-phase classification & shard grouping
+# Step-phase classification & STRICT shard detection
 # ---------------------------------------------------------------------------
 
 _TEARDOWN_RE = re.compile(
@@ -250,27 +252,62 @@ def classify_step_phase(step_name: str) -> str:
     return "other"
 
 
-_SHARD_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # "playwright (1/4)" or "e2e (shard 2/4)" or "test [3/4]"
-    re.compile(r"^(?P<base>.+?)\s*[\(\[]\s*(?:shard|group|chunk|partition)?\s*(?P<idx>\d+)\s*/\s*(?P<total>\d+)\s*[\)\]]\s*$", re.I),
-    # "acceptance-core (1, 4)" or "test (shard 2)" or "test (2)"
-    re.compile(r"^(?P<base>.+?)\s*[\(\[]\s*(?:shard|group|chunk|partition)?[\s:=#-]*(?P<idx>\d+)(?:\s*,\s*\d+)?\s*[\)\]]\s*$", re.I),
-    # "test-shard-1" or "test shard 2"
-    re.compile(r"^(?P<base>.+?)[-_ ]+(?:shard|group|chunk|partition)[-_ ]*(?P<idx>\d+)\s*$", re.I),
+# Unambiguous shard patterns (fraction `i/N` or explicit shard/partition/chunk/split keyword)
+_EXPLICIT_SHARD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "e2e (1/4)", "playwright [2/4]", "test (shard 3 of 4)"
+    re.compile(
+        r"^(?P<base>.+?)\s*[\(\[]\s*(?:shard|group|chunk|partition|split)?\s*(?P<idx>\d+)\s*(?:/|\bof\b)\s*(?P<total>\d+)\s*[\)\]]\s*$",
+        re.I,
+    ),
+    # "test (shard 2)", "test (partition-1)", "test [group 3]"
+    re.compile(
+        r"^(?P<base>.+?)\s*[\(\[]\s*(?:shard|group|chunk|partition|split)[\s:=#-]*(?P<idx>\d+)(?:\s*,\s*\d+)?\s*[\)\]]\s*$",
+        re.I,
+    ),
+    # "test-shard-1", "e2e_partition_2"
+    re.compile(
+        r"^(?P<base>.+?)[-_ ]+(?:shard|group|chunk|partition|split)[-_ ]*(?P<idx>\d+)\s*$",
+        re.I,
+    ),
+)
+
+# Bare integer candidate (e.g. "acceptance (1)") — ONLY promoted to shard if siblings form 0..k-1 or 1..k!
+_BARE_INT_CANDIDATE_RE = re.compile(r"^(?P<base>.+?)\s*[\(\[]\s*(?P<idx>\d+)\s*[\)\]]\s*$")
+_VERSION_HINT_RE = re.compile(
+    r"\b(?:node|nodejs|python|py|go|golang|rust|ruby|java|jdk|php|ubuntu|macos|windows|postgres|pg|mysql|redis|debian|alpine)\b",
+    re.I,
 )
 
 
-def extract_shard_group(job_name: str) -> tuple[str, str] | None:
-    """Return (group_base_name, shard_id) if job_name looks like a matrix shard."""
+def extract_shard_group(job_name: str) -> tuple[str, int, bool] | None:
+    """Return (group_base, shard_index, is_explicit) if job_name is a shard or bare-int candidate."""
     name = (job_name or "").strip()
-    for pat in _SHARD_PATTERNS:
+    for pat in _EXPLICIT_SHARD_PATTERNS:
         m = pat.match(name)
         if m:
             base = m.group("base").strip(" -_:/")
-            idx = m.group("idx")
             if base:
-                return base, idx
+                return base, int(m.group("idx")), True
+    m_bare = _BARE_INT_CANDIDATE_RE.match(name)
+    if m_bare:
+        base = m_bare.group("base").strip(" -_:/")
+        if base and not _VERSION_HINT_RE.search(base):
+            return base, int(m_bare.group("idx")), False
     return None
+
+
+def _is_valid_shard_indices(indices: list[int], is_explicit: bool) -> bool:
+    """Verify sibling indices look like real shards (never Node 18/20/22 or port numbers)."""
+    unique = sorted(set(indices))
+    if len(unique) < 2:
+        return False
+    if is_explicit:
+        return True
+    # For bare numbers without "shard" or "/N": MUST be contiguous 0..k-1 or 1..k!
+    start = unique[0]
+    if start not in (0, 1):
+        return False
+    return unique == list(range(start, start + len(unique)))
 
 
 def _normalize_job_key(name: str) -> str:
@@ -280,22 +317,97 @@ def _normalize_job_key(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Core telemetry analysis
+# Per-workflow grouping & local DAG loader
 # ---------------------------------------------------------------------------
+
+def _run_workflow_key(run: dict[str, Any]) -> str:
+    path = str(run.get("path") or "").strip()
+    if path:
+        return Path(path).name
+    wf_id = run.get("workflow_id")
+    name = str(run.get("name") or "").strip()
+    if name:
+        return name
+    return str(wf_id) if wf_id is not None else "default"
+
+
+def _select_workflow_runs(
+    runs: list[dict[str, Any]],
+    jobs_by_run: dict[str, list[dict[str, Any]]],
+    workflow_filter: str | None,
+) -> tuple[str | None, list[dict[str, Any]], list[str]]:
+    """Isolate runs belonging to a single workflow so jobs from different workflows never collide."""
+    if not runs:
+        return workflow_filter, [], []
+
+    by_wf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in runs:
+        by_wf[_run_workflow_key(r)].append(r)
+
+    if workflow_filter:
+        target = Path(workflow_filter).name.lower()
+        target_stem = Path(workflow_filter).stem.lower()
+        matched: list[dict[str, Any]] = []
+        matched_key: str | None = None
+        for k, group in by_wf.items():
+            if (
+                k.lower() == target
+                or Path(k).stem.lower() == target_stem
+                or any(
+                    Path(str(r.get("path") or "")).name.lower() == target
+                    or str(r.get("name") or "").lower() in {workflow_filter.lower(), target_stem}
+                    for r in group
+                )
+            ):
+                matched.extend(group)
+                matched_key = workflow_filter if k.lower() != target else k
+        others = sorted(k for k in by_wf if k != matched_key and Path(k).stem.lower() != target_stem)
+        return matched_key or workflow_filter, matched, others
+
+    if len(by_wf) == 1:
+        only_key = next(iter(by_wf))
+        return only_key, by_wf[only_key], []
+
+    # Auto-select primary CI workflow: prefer detailed runs + CI/test naming + highest count
+    def wf_score(kv: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, int]:
+        wkey, grp = kv
+        detailed = sum(1 for r in grp if str(r.get("id", "")) in jobs_by_run)
+        is_ci_name = 1 if re.search(r"(?:^ci\b|test|build|check|verify)", wkey, re.I) else 0
+        return (detailed > 0, is_ci_name, len(grp))
+
+    selected_key, selected_runs = max(by_wf.items(), key=wf_score)
+    others = sorted(k for k in by_wf if k != selected_key)
+    return selected_key, selected_runs, others
+
 
 def _load_local_dag(
     root: Path | None, workflow_filter: str | None = None
 ) -> dict[str, dict[str, Any]]:
-    """Build {job_id: {name, needs, file}} from local .github/workflows/*.yml."""
+    """Build {job_id: {name, needs, file}} from the matching local `.github/workflows/*.yml`."""
     if root is None or not (root / ".github" / "workflows").is_dir():
         return {}
     wf_dir = root / ".github" / "workflows"
     dag: dict[str, dict[str, Any]] = {}
-    for wf_path in sorted(wf_dir.iterdir()):
-        if not wf_path.is_file() or wf_path.suffix.lower() not in {".yml", ".yaml"}:
-            continue
-        if workflow_filter and wf_path.name != workflow_filter:
-            continue
+    wf_files = sorted(
+        p for p in wf_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
+    )
+    if workflow_filter:
+        target = Path(workflow_filter).name.lower()
+        exact = [p for p in wf_files if p.name.lower() == target]
+        if exact:
+            wf_files = exact
+        else:
+            # Match by top-level `name:` field
+            by_name = []
+            for p in wf_files:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                wf_tmp = audit_ci.parse_workflow(p.name, txt)
+                if wf_tmp.name.lower() == workflow_filter.lower():
+                    by_name.append(p)
+            wf_files = by_name
+
+    for wf_path in wf_files:
         rel = wf_path.relative_to(root).as_posix()
         wf = audit_ci.parse_workflow(rel, wf_path.read_text(encoding="utf-8", errors="ignore"))
         for jid, jinfo in wf.jobs.items():
@@ -317,7 +429,6 @@ def _compute_dag_critical_path(
     if not dag:
         return {"source": "none", "chain": [], "total_s": 0.0}
 
-    # Map normalized job name/id -> measured duration (using max across matrix shards!)
     dur_by_norm: dict[str, float] = {}
     for jname, stats in job_stats.items():
         norm = _normalize_job_key(jname)
@@ -377,7 +488,6 @@ def _compute_observed_critical_path(
     jobs_by_run: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
     """Fallback critical path from observed job start/end timestamps when YAML isn't local."""
-    # Find the run closest to median wall time among completed successful runs
     scored_runs: list[tuple[float, str]] = []
     for run in runs:
         if run.get("conclusion") != "success":
@@ -393,7 +503,10 @@ def _compute_observed_critical_path(
 
     scored_runs.sort()
     _, median_rid = scored_runs[len(scored_runs) // 2]
-    jobs = jobs_by_run[median_rid]
+    # Use only the latest attempt's jobs for timeline reconstruction
+    all_jobs = jobs_by_run[median_rid]
+    max_att = max((int(j.get("run_attempt") or 1) for j in all_jobs), default=1)
+    jobs = [j for j in all_jobs if int(j.get("run_attempt") or 1) == max_att]
 
     intervals: list[tuple[float, float, str]] = []
     for j in jobs:
@@ -404,19 +517,16 @@ def _compute_observed_critical_path(
     if not intervals:
         return {"source": "none", "chain": [], "total_s": 0.0}
 
-    # Walk backward from the latest-finishing job to preceding jobs finishing just before it starts
     intervals.sort(key=lambda x: x[1])
     cur = intervals[-1]
     chain_rev = [cur]
     while True:
-        # Look for a job ending before cur starts (within 60s handoff gap)
         preds = [
             iv for iv in intervals
             if iv[1] <= cur[0] + 5.0 and iv[1] >= cur[0] - 120.0 and iv is not cur
         ]
         if not preds:
             break
-        # Pick the latest-finishing predecessor
         best_pred = max(preds, key=lambda x: x[1])
         chain_rev.append(best_pred)
         cur = best_pred
@@ -433,16 +543,24 @@ def _compute_observed_critical_path(
     }
 
 
+# ---------------------------------------------------------------------------
+# Core telemetry analysis
+# ---------------------------------------------------------------------------
+
 def analyze_history(
     snapshot: dict[str, Any],
     *,
     repo_root: Path | None = None,
     workflow_filter: str | None = None,
 ) -> dict[str, Any]:
-    """Analyze a GitHub Actions runs+jobs snapshot and optionally rank static CI findings."""
+    """Analyze a GitHub Actions runs+jobs snapshot isolated to a single workflow."""
     started = time.perf_counter()
-    runs: list[dict[str, Any]] = list(snapshot.get("runs", []))
+    raw_runs: list[dict[str, Any]] = list(snapshot.get("runs", []))
     jobs_by_run: dict[str, list[dict[str, Any]]] = dict(snapshot.get("jobs_by_run", {}))
+
+    selected_wf, runs, other_workflows = _select_workflow_runs(
+        raw_runs, jobs_by_run, workflow_filter or snapshot.get("workflow")
+    )
 
     run_wall_s: list[float] = []
     run_queue_s: list[float] = []
@@ -451,11 +569,15 @@ def analyze_history(
     total_billable_minutes = 0.0
     conclusions: dict[str, int] = defaultdict(int)
 
-    # Flake detection trackers
-    sha_outcomes: dict[tuple[str, str], list[tuple[int, str, float]]] = defaultdict(list)
+    # Flake detection trackers (3 independent signals!)
+    sha_run_outcomes: dict[str, list[tuple[int, str, float]]] = defaultdict(list)
     job_sha_outcomes: dict[tuple[str, str], list[tuple[int, str, float]]] = defaultdict(list)
+    rerun_to_green_runs: list[dict[str, Any]] = []
+    flaky_jobs: dict[str, dict[str, Any]] = {}
+    flaky_commits: set[str] = set()
+    flaky_wasted_minutes = 0.0
 
-    # Per-job duration and phase accumulators
+    # Per-job duration and phase accumulators (latest attempt per run)
     job_durations: dict[str, list[float]] = defaultdict(list)
     job_queue_waits: dict[str, list[float]] = defaultdict(list)
     job_phase_totals: dict[str, dict[str, list[float]]] = defaultdict(
@@ -465,14 +587,17 @@ def analyze_history(
         lambda: defaultdict(list)
     )
 
-    # Per-run shard tracker: run_id -> group_base -> list[(shard_id, dur_s)]
-    run_shards: dict[str, dict[str, list[tuple[str, float]]]] = defaultdict(
+    # Per-run shard candidates: run_id -> group_base -> (is_explicit, list[(idx, dur_s)])
+    run_shard_candidates: dict[str, dict[str, list[tuple[int, bool, float]]]] = defaultdict(
         lambda: defaultdict(list)
     )
+    detailed_runs_count = 0
 
     for run in runs:
         rid = str(run.get("id", ""))
         conc = str(run.get("conclusion") or run.get("status") or "unknown").lower()
+        run_attempt = int(run.get("run_attempt") or 1)
+        sha = str(run.get("head_sha") or rid)
         conclusions[conc] += 1
 
         wall = _duration_s(run.get("created_at"), run.get("updated_at"))
@@ -485,31 +610,67 @@ def analyze_history(
             run_wall_s.append(exec_wall)
 
         jobs = jobs_by_run.get(rid, [])
+        if rid in jobs_by_run:
+            detailed_runs_count += 1
+
+        # Group jobs in this run by name to detect multi-attempt (`filter=all`) reruns!
+        jobs_by_name_in_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
         run_billable_s = 0.0
         for job in jobs:
             jname = str(job.get("name") or "unnamed")
-            jconc = str(job.get("conclusion") or job.get("status") or "unknown").lower()
+            jobs_by_name_in_run[jname].append(job)
             jdur = _duration_s(job.get("started_at"), job.get("completed_at"))
-            jqueue = _duration_s(job.get("created_at"), job.get("started_at"))
             if jdur is not None:
                 run_billable_s += jdur
+
+        # Detect per-job multi-attempt flakes inside the same run (`filter=all`)
+        found_attempt_flake_in_run = False
+        for jname, jlist in jobs_by_name_in_run.items():
+            # Sort attempts ascending
+            jlist_sorted = sorted(jlist, key=lambda x: int(x.get("run_attempt") or 1))
+            failed_attempts_s = 0.0
+            had_fail = False
+            had_pass_after_fail = False
+            for j in jlist_sorted:
+                jc = str(j.get("conclusion") or "").lower()
+                jd = _duration_s(j.get("started_at"), j.get("completed_at")) or 0.0
+                ja = int(j.get("run_attempt") or 1)
+                if jc in {"success", "failure"}:
+                    job_sha_outcomes[(sha, jname)].append((ja, jc, jd))
+                if jc == "failure":
+                    had_fail = True
+                    failed_attempts_s += jd
+                elif jc == "success" and had_fail:
+                    had_pass_after_fail = True
+
+            if had_pass_after_fail:
+                found_attempt_flake_in_run = True
+                flaky_commits.add(sha)
+                wasted_m = failed_attempts_s / 60.0
+                flaky_wasted_minutes += wasted_m
+                entry = flaky_jobs.setdefault(
+                    jname, {"job": jname, "flaky_commits": 0, "wasted_minutes": 0.0}
+                )
+                entry["flaky_commits"] += 1
+                entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_m, 2)
+
+            # Use the latest attempt of this job for p50/p95 duration & shard analysis
+            latest_j = jlist_sorted[-1]
+            jconc = str(latest_j.get("conclusion") or latest_j.get("status") or "unknown").lower()
+            jdur = _duration_s(latest_j.get("started_at"), latest_j.get("completed_at"))
+            jqueue = _duration_s(latest_j.get("created_at"), latest_j.get("started_at"))
+            if jdur is not None:
                 if jconc in {"success", "failure"}:
                     job_durations[jname].append(jdur)
                 shard_info = extract_shard_group(jname)
                 if shard_info and jconc == "success":
-                    run_shards[rid][shard_info[0]].append((shard_info[1], jdur))
+                    base, idx, is_exp = shard_info
+                    run_shard_candidates[rid][base].append((idx, is_exp, jdur))
             if jqueue is not None:
                 job_queue_waits[jname].append(jqueue)
 
-            # Track per-job flake across commits / attempts
-            sha = str(run.get("head_sha") or "")
-            attempt = int(run.get("run_attempt") or 1)
-            if sha and jconc in {"success", "failure"}:
-                job_sha_outcomes[(sha, jname)].append((attempt, jconc, jdur or 0.0))
-
-            # Step-level phase breakdown
             phases: dict[str, float] = defaultdict(float)
-            for step in job.get("steps") or []:
+            for step in latest_j.get("steps") or []:
                 sname = str(step.get("name") or "")
                 sdur = _duration_s(step.get("started_at"), step.get("completed_at"))
                 if sdur is None:
@@ -521,6 +682,19 @@ def analyze_history(
                 for ph in ("setup", "build", "test", "teardown", "other"):
                     job_phase_totals[jname][ph].append(phases.get(ph, 0.0))
 
+        # Signal 2: run_attempt > 1 with conclusion == success (even if jobs weren't fetched with filter=all!)
+        if run_attempt > 1 and conc == "success":
+            rerun_to_green_runs.append(
+                {"run_id": rid, "head_sha": sha, "attempts": run_attempt}
+            )
+            if not found_attempt_flake_in_run and sha not in flaky_commits:
+                flaky_commits.add(sha)
+                entry = flaky_jobs.setdefault(
+                    selected_wf or "workflow",
+                    {"job": selected_wf or "workflow", "flaky_commits": 0, "wasted_minutes": 0.0},
+                )
+                entry["flaky_commits"] += 1
+
         if run_billable_s == 0.0 and wall is not None:
             run_billable_s = wall
         total_billable_minutes += run_billable_s / 60.0
@@ -529,11 +703,40 @@ def analyze_history(
             cancelled_runs += 1
             cancelled_minutes += run_billable_s / 60.0
 
-        sha = str(run.get("head_sha") or "")
-        wf_name = str(run.get("name") or run.get("path") or "workflow")
-        attempt = int(run.get("run_attempt") or 1)
         if sha and conc in {"success", "failure"}:
-            sha_outcomes[(sha, wf_name)].append((attempt, conc, run_billable_s))
+            sha_run_outcomes[sha].append((run_attempt, conc, run_billable_s))
+
+    # Signal 3: Same SHA across multiple separate runs (failed then passed)
+    for (sha, jname), events in job_sha_outcomes.items():
+        if sha in flaky_commits:
+            continue
+        has_fail = any(c == "failure" for _, c, _ in events)
+        has_pass = any(c == "success" for _, c, _ in events)
+        if has_fail and has_pass:
+            flaky_commits.add(sha)
+            wasted_s = sum(d for _, c, d in events if c == "failure")
+            flaky_wasted_minutes += wasted_s / 60.0
+            entry = flaky_jobs.setdefault(
+                jname, {"job": jname, "flaky_commits": 0, "wasted_minutes": 0.0}
+            )
+            entry["flaky_commits"] += 1
+            entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_s / 60.0, 2)
+
+    for sha, events in sha_run_outcomes.items():
+        if sha in flaky_commits:
+            continue
+        has_fail = any(c == "failure" for _, c, _ in events)
+        has_pass = any(c == "success" for _, c, _ in events)
+        if has_fail and has_pass:
+            flaky_commits.add(sha)
+            wasted_s = sum(d for _, c, d in events if c == "failure")
+            flaky_wasted_minutes += wasted_s / 60.0
+            wf_label = selected_wf or "workflow"
+            entry = flaky_jobs.setdefault(
+                wf_label, {"job": wf_label, "flaky_commits": 0, "wasted_minutes": 0.0}
+            )
+            entry["flaky_commits"] += 1
+            entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_s / 60.0, 2)
 
     # Build per-job summary table
     job_stats: dict[str, dict[str, Any]] = {}
@@ -558,13 +761,15 @@ def analyze_history(
             "test_pct": test_pct,
         }
 
-    # Shard imbalance analysis across runs
+    # Strict shard imbalance analysis (validates contiguous 0..k-1 / 1..k for bare ints!)
     shard_groups_agg: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rid, groups in run_shards.items():
+    for rid, groups in run_shard_candidates.items():
         for base, items in groups.items():
-            if len(items) < 2:
+            indices = [idx for idx, _, _ in items]
+            is_exp = any(exp for _, exp, _ in items)
+            if not _is_valid_shard_indices(indices, is_exp):
                 continue
-            durs = [d for _, d in items]
+            durs = [d for _, _, d in items]
             slowest = max(durs)
             fastest = min(durs)
             mean_d = sum(durs) / len(durs)
@@ -596,56 +801,24 @@ def analyze_history(
                 "fastest_p50_s": med_fast,
                 "max_min_ratio": med_ratio,
                 "imbalanced": med_ratio > 1.25,
-                "est_critical_path_savings_s": med_waste_s,
+                "measured_straggler_delta_s": med_waste_s,
             }
         )
-    shard_imbalance.sort(key=lambda x: x["est_critical_path_savings_s"], reverse=True)
+    shard_imbalance.sort(key=lambda x: x["measured_straggler_delta_s"], reverse=True)
 
-    # Flaky commit/job detection
-    flaky_jobs: dict[str, dict[str, Any]] = {}
-    flaky_wasted_minutes = 0.0
-    flaky_commits: set[str] = set()
-    for (sha, jname), events in job_sha_outcomes.items():
-        has_fail = any(c == "failure" for _, c, _ in events)
-        has_pass = any(c == "success" for _, c, _ in events)
-        if has_fail and has_pass:
-            flaky_commits.add(sha)
-            wasted_s = sum(d for _, c, d in events if c == "failure")
-            flaky_wasted_minutes += wasted_s / 60.0
-            entry = flaky_jobs.setdefault(
-                jname, {"job": jname, "flaky_commits": 0, "wasted_minutes": 0.0}
-            )
-            entry["flaky_commits"] += 1
-            entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_s / 60.0, 2)
-
-    # Also detect run-level flakes even if job details weren't fetched for all runs
-    for (sha, wf_name), events in sha_outcomes.items():
-        has_fail = any(c == "failure" for _, c, _ in events)
-        has_pass = any(c == "success" for _, c, _ in events)
-        if has_fail and has_pass and sha not in flaky_commits:
-            flaky_commits.add(sha)
-            wasted_s = sum(d for _, c, d in events if c == "failure")
-            flaky_wasted_minutes += wasted_s / 60.0
-            entry = flaky_jobs.setdefault(
-                wf_name, {"job": wf_name, "flaky_commits": 0, "wasted_minutes": 0.0}
-            )
-            entry["flaky_commits"] += 1
-            entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_s / 60.0, 2)
-
-    unique_shas = {str(r.get("head_sha") or "") for r in runs if r.get("head_sha")}
+    unique_shas = {str(r.get("head_sha") or r.get("id") or "") for r in runs if r.get("head_sha") or r.get("id")}
     flake_rate_pct = (
         round((len(flaky_commits) / len(unique_shas)) * 100.0, 1) if unique_shas else 0.0
     )
 
-    # Critical path (local DAG preferred, observed timeline fallback)
-    dag = _load_local_dag(repo_root, workflow_filter=workflow_filter)
+    # Critical path isolated to selected workflow DAG
+    dag = _load_local_dag(repo_root, workflow_filter=selected_wf)
     cp_p50 = _compute_dag_critical_path(dag, job_stats, metric="p50_s")
     cp_p95 = _compute_dag_critical_path(dag, job_stats, metric="p95_s")
     if cp_p50["source"] == "none":
         cp_p50 = _compute_observed_critical_path(runs, jobs_by_run)
         cp_p95 = cp_p50
 
-    # Aggregate step-phase breakdown across all jobs
     all_setup_s = sum(s["phases_p50_s"]["setup"] for s in job_stats.values())
     all_build_s = sum(s["phases_p50_s"]["build"] for s in job_stats.values())
     all_test_s = sum(s["phases_p50_s"]["test"] for s in job_stats.values())
@@ -659,10 +832,9 @@ def analyze_history(
         "teardown_pct": round((all_teardown_s / phase_grand) * 100.0, 1) if phase_grand else 0.0,
     }
 
-    # Build impact-ranked opportunities (live telemetry + static audit_ci.py findings!)
     opportunities = _build_impact_ranked_opportunities(
         repo_root=repo_root,
-        workflow_filter=workflow_filter,
+        workflow_filter=selected_wf,
         runs_count=max(1, len(runs)),
         wall_p50_s=_percentile(run_wall_s, 50),
         cancelled_minutes=cancelled_minutes,
@@ -675,9 +847,10 @@ def analyze_history(
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
         "repo": snapshot.get("repo"),
-        "workflow": snapshot.get("workflow"),
+        "workflow": selected_wf,
+        "other_workflows_in_snapshot": other_workflows,
         "runs_analyzed": len(runs),
-        "jobs_runs_detailed": len(jobs_by_run),
+        "jobs_runs_detailed": detailed_runs_count,
         "conclusions": dict(sorted(conclusions.items())),
         "wall_time": {
             "p50_s": round(_percentile(run_wall_s, 50), 1),
@@ -698,10 +871,11 @@ def analyze_history(
         },
         "flakiness": {
             "flaky_commits": len(flaky_commits),
+            "rerun_to_green_runs": len(rerun_to_green_runs),
             "unique_commits": len(unique_shas),
             "flake_rate_pct": flake_rate_pct,
             "wasted_minutes": round(flaky_wasted_minutes, 1),
-            "jobs": sorted(flaky_jobs.values(), key=lambda x: x["wasted_minutes"], reverse=True),
+            "jobs": sorted(flaky_jobs.values(), key=lambda x: (-x["flaky_commits"], -x["wasted_minutes"])),
         },
         "shard_imbalance": shard_imbalance,
         "jobs": job_stats,
@@ -735,73 +909,84 @@ def _build_impact_ranked_opportunities(
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
 
-    # 1. Live shard imbalance opportunities
+    # 1. MEASURED shard imbalance (exact slowest - mean delta from API timestamps)
     for sh in shard_imbalance:
-        if sh["imbalanced"] and sh["est_critical_path_savings_s"] >= 5.0:
+        if sh["imbalanced"] and sh["measured_straggler_delta_s"] >= 5.0:
             items.append(
                 {
                     "source": "live-telemetry",
+                    "basis": "measured",
                     "rule": "shard-imbalance",
                     "severity": "high" if sh["max_min_ratio"] >= 1.5 else "medium",
                     "target": sh["group"],
-                    "est_minutes_saved_per_pr": round(sh["est_critical_path_savings_s"] / 60.0, 2),
+                    "est_minutes_saved_per_pr": round(sh["measured_straggler_delta_s"] / 60.0, 2),
                     "evidence": (
-                        f"Shards finish {sh['max_min_ratio']}x apart "
+                        f"Measured shard skew {sh['max_min_ratio']}x "
                         f"(slowest {_fmt_dur(sh['slowest_p50_s'])} vs fastest {_fmt_dur(sh['fastest_p50_s'])} across {sh['shard_count']} shards)."
                     ),
                     "fix": "Generate `.ci/durations.json` (`python scripts/ci_history.py --generate-durations`) and enable LPT sharding (`pytest-split --algorithm=least_duration` / Playwright `--shard` / `nextest --partition hash`).",
                 }
             )
 
-    # 2. Live flaky jobs
+    # 2. MEASURED flaky jobs/runs
     for fj in flaky_jobs:
         per_pr = round(fj["wasted_minutes"] / max(1, runs_count), 2)
         items.append(
             {
                 "source": "live-telemetry",
+                "basis": "measured",
                 "rule": "flaky-job-reruns",
                 "severity": "high" if fj["flaky_commits"] >= 2 else "medium",
                 "target": fj["job"],
-                "est_minutes_saved_per_pr": max(0.1, per_pr),
-                "evidence": f"Job `{fj['job']}` failed then passed on the same commit {fj['flaky_commits']} time(s) ({fj['wasted_minutes']}m wasted).",
+                "est_minutes_saved_per_pr": per_pr,
+                "evidence": (
+                    f"Measured {fj['flaky_commits']} rerun-to-green / flaky commit(s) on `{fj['job']}`"
+                    + (f" ({fj['wasted_minutes']}m failed-attempt compute wasted)." if fj["wasted_minutes"] > 0 else " (run_attempt > 1; fetch with filter=all for exact failed minutes).")
+                ),
                 "fix": "Isolate shared state/races, replace fixed sleeps with web-first waits, and prove 2x parallel/shuffled stability instead of rerunning.",
             }
         )
 
-    # 3. High setup overhead jobs (>45% setup AND >60s setup)
+    # 3. MEASURED setup-dominated jobs (reports exact measured setup time — no fabricated multiplier)
     for jname, st in job_stats.items():
         setup_s = st["phases_p50_s"]["setup"]
         if st["setup_pct"] >= 45.0 and setup_s >= 60.0:
             items.append(
                 {
                     "source": "live-telemetry",
+                    "basis": "measured",
                     "rule": "setup-dominated-job",
                     "severity": "medium",
                     "target": jname,
-                    "est_minutes_saved_per_pr": round((setup_s * 0.6) / 60.0, 2),
-                    "evidence": f"Job `{jname}` spends {_fmt_dur(setup_s)} ({st['setup_pct']}%) in setup/install vs {_fmt_dur(st['phases_p50_s']['test'])} ({st['test_pct']}%) running tests.",
+                    "est_minutes_saved_per_pr": round(setup_s / 60.0, 2),
+                    "evidence": f"Measured {_fmt_dur(setup_s)} ({st['setup_pct']}%) in setup/install vs {_fmt_dur(st['phases_p50_s']['test'])} ({st['test_pct']}%) running tests (upper bound = full setup time).",
                     "fix": "Cache package managers by lockfile hash (`uv`, `pnpm`, `rust-cache`, `sccache`), build once and pass artifacts, or pre-bake heavy toolchains into a CI image.",
                 }
             )
 
-    # 4. Enrich static audit_ci.py findings with measured minutes saved per PR
+    # 4. Static audit_ci.py findings — explicitly marked `heuristic_estimate` unless backed by exact step/dep duration!
     if repo_root is not None and repo_root.is_dir():
         ci_audit = audit_ci.audit_repo(repo_root)
         for f in ci_audit.get("findings", []):
-            if workflow_filter and Path(f["file"]).name != workflow_filter:
+            if workflow_filter and Path(f["file"]).name.lower() != Path(workflow_filter).name.lower():
                 continue
             rule = f["rule"]
             job_id = f["job"]
+            basis = "heuristic_estimate"
             est_m = 0.0
             jst = _lookup_job_stat(job_id, job_stats) if job_id != "(workflow)" else None
 
-            if rule in {"missing-concurrency", "missing-cancel-in-progress"}:
-                est_m = round(cancelled_minutes / max(1, runs_count), 2) if cancelled_minutes > 0 else 1.5
+            if rule in {"missing-concurrency", "missing-cancel-in-progress"} and cancelled_minutes > 0:
+                basis = "measured"
+                est_m = round(cancelled_minutes / max(1, runs_count), 2)
             elif rule == "serial-needs-build-blocks-core":
-                # Extract blocking job id from message if present
                 m = re.search(r"waits on [^\`]*`([^`]+)`", f["message"])
                 dep_st = _lookup_job_stat(m.group(1), job_stats) if m else None
-                est_m = round(dep_st["p50_s"] / 60.0, 2) if dep_st else 2.5
+                if dep_st:
+                    basis = "measured"
+                    est_m = round(dep_st["p50_s"] / 60.0, 2)
+                else:
+                    est_m = 2.0
             elif rule == "playwright-in-non-web-job":
                 pw_s = 0.0
                 for jn, smap in step_durations_by_job.items():
@@ -809,30 +994,24 @@ def _build_impact_ranked_opportunities(
                         for sname, sdurs in smap.items():
                             if "playwright" in sname.lower() or "browser" in sname.lower():
                                 pw_s += _percentile(sdurs, 50)
-                est_m = round(pw_s / 60.0, 2) if pw_s > 0 else 1.5
-            elif rule == "unsharded-playwright":
-                if jst:
-                    est_m = round((jst["phases_p50_s"]["test"] or jst["p50_s"]) * 0.65 / 60.0, 2)
-                else:
-                    est_m = 3.0
-            elif rule in {"pip-without-uv-or-cache", "missing-node-cache", "missing-uv-cache", "missing-rust-cache", "missing-go-cache"}:
-                if jst and jst["phases_p50_s"]["setup"] > 0:
-                    est_m = round((jst["phases_p50_s"]["setup"] * 0.65) / 60.0, 2)
-                else:
-                    est_m = 1.0
-            elif rule in {"postgres-without-tmpfs", "go-test-count-1", "cargo-incremental-with-sccache"}:
-                if jst:
-                    est_m = round((jst["p50_s"] * 0.4) / 60.0, 2)
+                if pw_s > 0:
+                    basis = "measured"
+                    est_m = round(pw_s / 60.0, 2)
                 else:
                     est_m = 1.5
+            elif rule == "unsharded-playwright":
+                est_m = round(((jst["phases_p50_s"]["test"] or jst["p50_s"]) * 0.65) / 60.0, 2) if jst else 2.5
+            elif rule in {"pip-without-uv-or-cache", "missing-node-cache", "missing-uv-cache", "missing-rust-cache", "missing-go-cache"}:
+                est_m = round((jst["phases_p50_s"]["setup"] * 0.5) / 60.0, 2) if (jst and jst["phases_p50_s"]["setup"] > 0) else 1.0
             elif rule == "missing-paths-filter":
-                est_m = round((wall_p50_s * 0.45) / 60.0, 2) if wall_p50_s > 0 else 2.0
+                est_m = round((wall_p50_s * 0.4) / 60.0, 2) if wall_p50_s > 0 else 2.0
             else:
                 est_m = 0.5 if f["severity"] == "high" else (0.25 if f["severity"] == "medium" else 0.1)
 
             items.append(
                 {
-                    "source": "static+telemetry",
+                    "source": "static+telemetry" if basis == "measured" else "static-heuristic",
+                    "basis": basis,
                     "rule": rule,
                     "severity": f["severity"],
                     "target": f"{f['file']}:{f['line']} ({job_id})",
@@ -842,7 +1021,8 @@ def _build_impact_ranked_opportunities(
                 }
             )
 
-    items.sort(key=lambda x: (-x["est_minutes_saved_per_pr"], x["rule"]))
+    # Sort: measured telemetry first (by impact), then heuristic estimates
+    items.sort(key=lambda x: (0 if x["basis"] == "measured" else 1, -x["est_minutes_saved_per_pr"], x["rule"]))
     return items
 
 
@@ -855,10 +1035,8 @@ def _testcase_to_nodeid(classname: str, name: str) -> str:
     tname = (name or "").strip()
     if not cls:
         return tname
-    # Already a file-path nodeid (pytest / Playwright)
     if "/" in cls or cls.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
         return f"{cls}::{tname}" if tname else cls
-    # Python dotted module.ClassName -> path/to/module.py::ClassName::test_name
     parts = cls.split(".")
     if parts and parts[-1][:1].isupper() and len(parts) >= 2:
         mod_path = "/".join(parts[:-1]) + ".py"
@@ -892,7 +1070,6 @@ def parse_junit_xml_text(xml_text: str) -> dict[str, float]:
             nodeid = _testcase_to_nodeid(classname, name)
         if not nodeid:
             continue
-        # Keep max observed duration if parameterized/repeated across XMLs
         durations[nodeid] = max(durations.get(nodeid, 0.0), round(dur, 4))
     return durations
 
@@ -1105,9 +1282,14 @@ def format_comparison(diff: dict[str, Any]) -> str:
 def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     lines: list[str] = []
     repo_label = data.get("repo") or "(local snapshot)"
+    wf_label = f" | workflow: {data['workflow']}" if data.get("workflow") else ""
     lines.append(
-        f"Greenlight CI History | {repo_label} | {data['runs_analyzed']} runs ({data['jobs_runs_detailed']} detailed) | {data['elapsed_ms']}ms"
+        f"Greenlight CI History | {repo_label}{wf_label} | {data['runs_analyzed']} runs ({data['jobs_runs_detailed']} detailed) | {data['elapsed_ms']}ms"
     )
+    if data.get("other_workflows_in_snapshot"):
+        others = ", ".join(data["other_workflows_in_snapshot"][:6])
+        lines.append(f"Other workflows in snapshot (pass --workflow to inspect): {others}")
+
     wt = data["wall_time"]
     qw = data["queue_wait"]
     pb = data["phase_breakdown"]
@@ -1121,7 +1303,7 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     )
     lines.append(
         f"Waste:       billable {data['billable_minutes_total']}m | cancelled {cw['wasted_minutes']}m ({cw['cancelled_runs']} runs) | "
-        f"flakes {fl['flake_rate_pct']}% ({fl['flaky_commits']}/{fl['unique_commits']} commits, {fl['wasted_minutes']}m wasted)"
+        f"flakes {fl['flake_rate_pct']}% ({fl['flaky_commits']}/{fl['unique_commits']} commits, {fl['rerun_to_green_runs']} reruns-to-green, {fl['wasted_minutes']}m wasted)"
     )
 
     cp50 = data["critical_path_p50"]
@@ -1144,7 +1326,7 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
             lines.append(
                 f"  [{flag}] {sh['group']} ({sh['shard_count']} shards): "
                 f"slowest {_fmt_dur(sh['slowest_p50_s'])} vs fastest {_fmt_dur(sh['fastest_p50_s'])} "
-                f"({sh['max_min_ratio']}x, ~{_fmt_dur(sh['est_critical_path_savings_s'])} recoverable)"
+                f"({sh['max_min_ratio']}x, measured straggler delta {_fmt_dur(sh['measured_straggler_delta_s'])})"
             )
 
     if data["jobs"]:
@@ -1162,10 +1344,11 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     opps = data["impact_ranked_findings"]
     if opps:
         lines.append("")
-        lines.append(f"Impact-Ranked Optimizations (ordered by est. minutes saved / PR):")
+        lines.append("Prioritized Optimizations (measured telemetry first, then heuristic estimates):")
         for idx, item in enumerate(opps[:top], start=1):
+            tag = "MEASURED" if item["basis"] == "measured" else "HEURISTIC EST."
             lines.append(
-                f"  {idx}. [~{item['est_minutes_saved_per_pr']:.2f}m/PR] [{item['severity'].upper()}] [{item['rule']}] {item['target']}"
+                f"  {idx}. [{tag} {item['est_minutes_saved_per_pr']:.2f}m/PR] [{item['severity'].upper()}] [{item['rule']}] {item['target']}"
             )
             lines.append(f"     Evidence: {item['evidence']}")
             lines.append(f"     Fix:      {item['fix']}")
@@ -1220,7 +1403,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top", type=int, default=10, help="Max ranked findings shown in text mode.")
     args = parser.parse_args(argv)
 
-    # Mode 1: Compare Before vs After JSON reports
     if args.compare:
         b_path, a_path = Path(args.compare[0]), Path(args.compare[1])
         if not b_path.is_file() or not a_path.is_file():
@@ -1237,7 +1419,6 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(args.path).resolve() if Path(args.path).is_dir() else None
 
-    # Mode 2: Generate `.ci/durations.json` from JUnit XMLs or `main` artifacts
     if args.generate_durations:
         out_path = Path(args.output)
         try:
@@ -1277,7 +1458,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
-    # Mode 3: Analyze live or offline GitHub Actions telemetry
     if args.from_json:
         snap_path = Path(args.from_json)
         if not snap_path.is_file():

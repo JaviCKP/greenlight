@@ -31,7 +31,7 @@ Treat slow test suites as bugs and eliminate them in **one complete pass**: capt
 Always invoke Greenlight's zero-dependency stdlib tools first (`<plugin_root>` is `${CLAUDE_PLUGIN_ROOT}` in Claude Code or this plugin's directory in Antigravity/Cursor/Codex/OpenCode):
 
 ```bash
-python <plugin_root>/scripts/verify_integrity.py snapshot . --output .greenlight-baseline.json
+python <plugin_root>/scripts/verify_integrity.py snapshot . --collect --output .greenlight-baseline.json
 python <plugin_root>/scripts/greenlight.py .
 ```
 
@@ -103,7 +103,7 @@ Keep context lean — read **only** the 1–2 stack references present in the ta
 
 Never declare completion until all five checks pass and are reported:
 
-1. **Rule #2 Mathematical Integrity Proof:** Run `python <plugin_root>/scripts/verify_integrity.py verify . --baseline .greenlight-baseline.json` (or `--base main`) and confirm **PASS** (0 deleted tests, 0 deleted assertions, 0 new skips/xfails/.only, 0 CI `|| true`/`continue-on-error`, 0 inflated retries).
+1. **Rule #2 Integrity & Collection Gate:** Run `python <plugin_root>/scripts/verify_integrity.py verify . --baseline .greenlight-baseline.json --collect` (or `--base main`) and confirm **PASS** (0 dropped runner-collected tests, 0 deleted/weakened assertions, 0 early returns, 0 loosened tolerances, 0 new skips/exclusions/`if: false`/`|| true`, 0 inflated retries).
 2. **Before / After Benchmark Table:** Cold + warm wall times, identical passing test count.
 3. **Parallel & Order-Independence Proof:**
    - Python: `pytest -n auto` green **2×** + 0 orphan processes; shared-DB DDL tests roll back cleanly and full-flush fallbacks clear ORM caches.

@@ -3,20 +3,25 @@
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
   1. Test files (Python, JS/TS, Go, Java/Kotlin, Rust):
-     - Newly introduced fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
-     - Newly introduced skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`,
-       `pytest.xfail`, `@unittest.skip`, `test.skip`, `it.skip`, `describe.skip`, `test.fixme`, `xit`,
-       `xdescribe`, `t.Skip*`, `@Disabled`, `@Ignore`, `#[ignore]`)
-     - Newly introduced focus filters (`it.only`, `test.only`, `describe.only`, `fit`, `fdescribe`)
-     - Deleted or reduced assertions (net assertion count drop in `Edit`/`MultiEdit`)
-     - Deleted test cases (net test definition drop in `Edit`/`MultiEdit`)
-     - Vacuous assertion weakening (`assert True`, `expect(true).toBe(true)`)
+     - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
+     - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
+       `@unittest.skip`, `test.skip`, `it.skip`, `describe.skip`, `test.fixme`, `xit`, `xdescribe`,
+       `t.Skip*`, `@Disabled`, `@Ignore`, `#[ignore]`)
+     - Focus filters (`it.only`, `test.only`, `describe.only`, `fit`, `fdescribe`)
+     - Deleted assertions OR weakened comparisons (`assert x == 42` -> `assert x`, `.toBe(42)` -> `.toBeTruthy()`)
+     - Deleted test functions
+     - Early `return` statements introduced inside test functions
+     - Loosened numeric tolerances (`abs=1e-6` -> `abs=0.5`, `toBeCloseTo(x, 6)` -> `toBeCloseTo(x, 1)`)
+     - Vacuous assertions (`assert True`, `expect(true).toBe(true)`)
   2. CI workflow files (`.github/workflows/*.yml`, `.gitlab-ci.yml`):
-     - Masked test failures (`|| true`, `|| :`, `; true`, `continue-on-error: true`, `allow_failure: true`)
+     - Masked or disabled test execution (`|| true`, `|| :`, `; true`, `continue-on-error: true`,
+       `allow_failure: true`, `if: false`, `if: ${{ false }}`, `when: never`)
+     - Test exclusion filters (`-k 'not ...'`, `--ignore=`, `--deselect=`, `--grep-invert`, `-E 'not ...'`)
      - Retry inflation (`--reruns N`, `--retries N` with N > 0)
   3. Test runner configs (`playwright.config.*`, `vitest.config.*`, `jest.config.*`, `pytest.ini`,
      `pyproject.toml`, `.config/nextest.toml`):
-     - Retry count added or increased (e.g. `retries: 0` -> `retries: 3`, `retries = 2`, `--reruns 3`)
+     - Retry inflation (`retries: 0` -> `retries: 3`, `retries = 2`, `--reruns 3`)
+     - Newly added test exclusions (`exclude:`, `testPathIgnorePatterns`, `testIgnore`, `-k 'not ...'`, `--ignore`)
 
 Always exits 0 and stays completely silent on clean edits. Set `GREENLIGHT_GUARDRAIL_BLOCK=1`
 to emit a hard `"decision": "block"` response when a violation is detected.
@@ -121,17 +126,25 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("@Disabled", re.compile(r"@Disabled\b")),
     ("@Ignore", re.compile(r"@Ignore\b")),
     ("#[ignore]", re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")),
-    # Vacuous assertions
+    # Vacuous assertions & early bare return in tests
     ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
     ("expect(true).toBe(true)", re.compile(r"\bexpect\s*\(\s*true\s*\)\s*\.\s*toBe\s*\(\s*true\s*\)")),
+    ("early return in test", re.compile(r"^\s*return(?:\s+None)?\s*;?\s*$")),
 )
 
 WORKFLOW_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("|| true", re.compile(r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$)")),
     ("continue-on-error: true", re.compile(r"\bcontinue-on-error\s*:\s*true\b", re.I)),
     ("allow_failure: true", re.compile(r"\ballow_failure\s*:\s*true\b", re.I)),
+    ("if: false", re.compile(r"^\s*(?:-\s+)?if\s*:\s*['\"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['\"]?\s*$", re.I)),
+    ("when: never", re.compile(r"^\s*(?:-\s+)?when\s*:\s*never\b", re.I)),
     ("--reruns", re.compile(r"--reruns(?:=|\s+)[1-9]\d*\b")),
     ("--retries", re.compile(r"--retries(?:=|\s+)[1-9]\d*\b")),
+    ("test exclusion filter", re.compile(r"(?:\s-k\s+['\"]?[^'\"]*\bnot\b|--ignore(?:=|\s+)|--deselect(?:=|\s+)|--grep-invert\b|\s-E\s+['\"]?[^'\"]*\bnot\b)")),
+)
+
+CONFIG_EXCLUSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("test exclusion config", re.compile(r"(?:\bexclude\s*:\s*\[|\btestPathIgnorePatterns\s*:|\btestIgnore\s*:|\s-k\s+['\"]?[^'\"]*\bnot\b|--ignore(?:=|\s+)|--deselect(?:=|\s+))")),
 )
 
 RETRY_VALUE_RE = re.compile(
@@ -139,7 +152,15 @@ RETRY_VALUE_RE = re.compile(
     re.I,
 )
 
-# Multi-language assertion & test-definition counters (for edit delta detection)
+# Tolerance & precision extractors
+TOLERANCE_FLOAT_RE = re.compile(
+    r"\b(?:abs|rel|abs_tol|rel_tol|delta|atol|rtol)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+)
+CLOSE_TO_DIGITS_RE = re.compile(
+    r"(?:\btoBeCloseTo\s*\([^,\n]+,\s*(\d+)\s*\)|\bplaces\s*=\s*(\d+))"
+)
+
+# Multi-language assertion, STRICT assertion, & test-definition counters
 ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "py": re.compile(
         r"(?:^\s*assert\b|\bself\.assert[A-Z]\w*\s*\(|\bpytest\.raises\s*\(|\bpytest\.warns\s*\(|\bexpect\s*\()",
@@ -155,6 +176,24 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "rs": re.compile(
         r"(?:\bassert(?:_eq|_ne)?!\s*\(|\bdebug_assert(?:_eq|_ne)?!\s*\()",
+    ),
+}
+
+STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "py": re.compile(
+        r"(?:^\s*assert\b[^\n]*(?:==|!=|<=|>=|<|>|\bin\b|\bis\b)|\bself\.assert(?:Equal|NotEqual|AlmostEqual|In|NotIn|Raises|DictEqual|ListEqual|CountEqual|Regex)\s*\(|\bpytest\.raises\s*\()",
+    ),
+    "js": re.compile(
+        r"(?:\.(?:toBe|toEqual|toStrictEqual|toHaveLength|toContain|toMatch|toThrow|toHaveBeenCalledWith|toBeCloseTo)\s*\(|\bassert\.(?:strictEqual|deepStrictEqual|equal|deepEqual)\s*\()",
+    ),
+    "go": re.compile(
+        r"(?:\b(?:require|assert)\.(?:Equal|NotEqual|NoError|Error|Contains|Len|Exactly)\s*\()",
+    ),
+    "java": re.compile(
+        r"(?:\b(?:assertEquals|assertNotEquals|assertSame|assertArrayEquals|assertThrows)\s*\(|\bassertThat\s*\([^\n]*\)\.(?:isEqualTo|contains|hasSize))",
+    ),
+    "rs": re.compile(
+        r"(?:\b(?:assert_eq|assert_ne|debug_assert_eq|debug_assert_ne)!\s*\(|\bassert!\s*\([^\n]*(?:==|!=|<=|>=|<|>))",
     ),
 }
 
@@ -220,7 +259,6 @@ def _added_lines(old_text: str, new_text: str) -> list[str]:
 
 
 def _extract_edit_pairs(tool_name: str, tool_input: dict[str, Any]) -> list[tuple[str, str]]:
-    """Return list of (old_text, new_text) pairs. For Write, old_text is ''."""
     if tool_name == "Write":
         content = tool_input.get("content")
         return [("", content)] if isinstance(content, str) else []
@@ -236,7 +274,6 @@ def _extract_edit_pairs(tool_name: str, tool_input: dict[str, Any]) -> list[tupl
                 if isinstance(new_s, str):
                     pairs.append((old_s if isinstance(old_s, str) else "", new_s))
         return pairs
-    # Default / Edit
     new_s = tool_input.get("new_string")
     if isinstance(new_s, str):
         old_s = tool_input.get("old_string")
@@ -270,6 +307,27 @@ def _max_retry_value(text: str, is_hash_comment: bool) -> int:
     return best
 
 
+def _extract_tolerance_bounds(text: str, is_hash_comment: bool) -> tuple[float, int | None]:
+    """Return (max_tolerance_float, min_precision_digits)."""
+    max_tol = 0.0
+    min_digits: int | None = None
+    for raw in text.splitlines():
+        code = _strip_comment(raw, is_hash_comment)
+        if not code:
+            continue
+        for m in TOLERANCE_FLOAT_RE.finditer(code):
+            try:
+                max_tol = max(max_tol, float(m.group(1)))
+            except ValueError:
+                pass
+        for m in CLOSE_TO_DIGITS_RE.finditer(code):
+            d_str = m.group(1) or m.group(2)
+            if d_str is not None:
+                d = int(d_str)
+                min_digits = d if min_digits is None else min(min_digits, d)
+    return max_tol, min_digits
+
+
 def check_payload(payload: dict[str, Any]) -> str | None:
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
@@ -295,16 +353,16 @@ def check_payload(payload: dict[str, Any]) -> str | None:
         if label not in hits:
             hits.append(label)
 
-    # 1. Test files: added antipatterns + deleted assertions + deleted test definitions
+    # 1. Test files
     if kind == "test":
         lang = _lang_for_test_file(file_path)
         assert_re = ASSERTION_PATTERNS[lang]
+        strict_re = STRICT_ASSERTION_PATTERNS[lang]
         test_re = TEST_DEF_PATTERNS[lang]
 
-        old_asserts = 0
-        new_asserts = 0
-        old_tests = 0
-        new_tests = 0
+        old_asserts = new_asserts = 0
+        old_strict = new_strict = 0
+        old_tests = new_tests = 0
         has_old_context = False
 
         for old_s, new_s in pairs:
@@ -319,15 +377,26 @@ def check_payload(payload: dict[str, Any]) -> str | None:
                 has_old_context = True
                 old_asserts += _count_matches(old_s, assert_re, is_hash)
                 new_asserts += _count_matches(new_s, assert_re, is_hash)
+                old_strict += _count_matches(old_s, strict_re, is_hash)
+                new_strict += _count_matches(new_s, strict_re, is_hash)
                 old_tests += _count_matches(old_s, test_re, is_hash)
                 new_tests += _count_matches(new_s, test_re, is_hash)
 
+                old_tol, old_dig = _extract_tolerance_bounds(old_s, is_hash)
+                new_tol, new_dig = _extract_tolerance_bounds(new_s, is_hash)
+                if old_tol > 0.0 and new_tol > old_tol:
+                    add_hit(f"loosened tolerance ({old_tol:g}->{new_tol:g})")
+                if old_dig is not None and new_dig is not None and new_dig < old_dig:
+                    add_hit(f"loosened precision ({old_dig}->{new_dig} digits)")
+
         if has_old_context and new_asserts < old_asserts:
             add_hit(f"deleted assertions ({old_asserts}->{new_asserts})")
+        elif has_old_context and new_strict < old_strict:
+            add_hit(f"weakened assertions ({old_strict}->{new_strict} strict)")
         if has_old_context and new_tests < old_tests:
             add_hit(f"deleted tests ({old_tests}->{new_tests})")
 
-    # 2. CI workflows: masked failures (`|| true`, `continue-on-error: true`, `allow_failure: true`) & retry flags
+    # 2. CI workflows
     elif kind == "workflow":
         for old_s, new_s in pairs:
             for raw in _added_lines(old_s, new_s):
@@ -338,7 +407,7 @@ def check_payload(payload: dict[str, Any]) -> str | None:
                     if pattern.search(code):
                         add_hit(label)
 
-    # 3. Runner configs: retry inflation (`retries: 0` -> `retries: 3`, `retries = 2`, `--reruns 3`)
+    # 3. Runner configs
     elif kind == "config":
         for old_s, new_s in pairs:
             old_max = _max_retry_value(old_s, is_hash)
@@ -348,6 +417,13 @@ def check_payload(payload: dict[str, Any]) -> str | None:
                     add_hit(f"inflated retries ({old_max}->{new_max})")
                 else:
                     add_hit(f"retries={new_max}")
+            for raw in _added_lines(old_s, new_s):
+                code = _strip_comment(raw, is_hash)
+                if not code:
+                    continue
+                for label, pattern in CONFIG_EXCLUSION_PATTERNS:
+                    if pattern.search(code):
+                        add_hit(label)
 
     if not hits:
         return None
@@ -356,7 +432,8 @@ def check_payload(payload: dict[str, Any]) -> str | None:
     joined = ", ".join(f"`{h}`" for h in hits)
     return (
         f"greenlight Rule #2: {display} introduced {joined} — keep 0 deleted/weakened "
-        "assertions, 0 skips/xfails/.only, 0 masked CI failures, 0 inflated retries, and 0 fixed sleeps."
+        "assertions, 0 early returns, 0 loosened tolerances, 0 skips/.only/exclusions, "
+        "0 masked/disabled CI tests, 0 inflated retries, and 0 fixed sleeps."
     )
 
 
