@@ -161,3 +161,28 @@ rust-test:
 - **Expected speedup:** 2×–4× faster layer pull/unpack vs. default gzip.
 - **Pattern:** Use `docker/build-push-action@v6` with BuildKit `cache-from: type=gha` and `cache-to: type=gha,mode=max,compression=zstd`.
 - **Guardrail:** GitHub Actions cache has a 10GB repo cap — set `scope=` per image and avoid `mode=max` on giant ephemeral debug layers that evict dependency caches.
+
+---
+
+## 8. Fast Failure Diagnostics (`$GITHUB_STEP_SUMMARY`, Focal-PR Hygiene & `--failed` Reruns)
+
+- **Write short failure digests to `$GITHUB_STEP_SUMMARY`:** Long Docker/PostgreSQL teardown logs often push pytest or Vitest failure tracebacks past CLI log-tail limits. Emit JUnit summaries or short failure tails unconditionally:
+  ```yaml
+  - name: Summarize test failures
+    if: ${{ failure() }}
+    run: |
+      python -c '
+      import xml.etree.ElementTree as ET, sys
+      from pathlib import Path
+      p = Path("junit.xml")
+      if not p.exists(): sys.exit(0)
+      root = ET.parse(p).getroot()
+      lines = [f"- `{tc.attrib.get(\"classname\")}.{tc.attrib.get(\"name\")}`"
+               for tc in root.iter("testcase")
+               if tc.find("failure") is not None or tc.find("error") is not None]
+      if lines:
+          print("### Failed Tests\n" + "\n".join(lines[:30]))
+      ' >> "$GITHUB_STEP_SUMMARY"
+  ```
+- **Protect the focal fast path:** Avoid bundling transversal CI/harness edits (`.github/workflows/**`, `conftest.py`, `vite.config.*`, impact maps) inside feature PRs unless strictly necessary — they disable `--changed` / affected-test trimming and force the full shard matrix on every commit.
+- **Stop blind push-to-push debugging:** When a deterministic E2E, lint, or shard failure hits CI, audit **every** sibling spec/test locally and run the exact gate to 100% green before pushing again. Reserve `gh run rerun <run_id> --failed` strictly for verified runner/OOM flakes once the underlying container resource limit is fixed (turning a 15m full rerun into a ~2m targeted job).

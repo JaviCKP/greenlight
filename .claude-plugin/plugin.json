@@ -1,6 +1,6 @@
 {
   "name": "greenlight",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Green CI at light speed: full Agent Plugin with slash commands (/greenlight:audit, /greenlight:ci, /greenlight:brittle), zero-dependency stack/test/CI auditors, a non-intrusive anti-cheat PostToolUse hook, and 5-layer skills to push test suites and GitHub Actions pipelines toward the hardware floor without weakening assertions or isolation.",
   "author": {
     "name": "JaviCKP",

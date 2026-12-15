@@ -91,6 +91,12 @@ export default defineConfig({
 4. **Next.js fast-layer hygiene:** Test App Router Route Handlers and Server Actions as direct functions in `node-shared`, UI components in `dom-shared` (`happy-dom`), and reserve `next build && next start` strictly for a small Playwright E2E suite.
 5. **Kill barrel-file transform bloat:** If Vitest's footer shows high `transform` time, replace giant `index.ts` re-export barrels (especially icon packs like `lucide-react`) with direct imports or Vite `resolve.alias`.
 
+### Right-Sizing `maxWorkers`, Heap & Timeouts on Container Runners
+- **Container cgroup mismatch:** Inside Docker or cgroup-capped runners (e.g., 2–4 vCPU / 1.5–4 GiB RAM on a 20-thread host), `os.availableParallelism()` leaks host CPU count. Whenever config/lockfile changes bypass `--changed` and trigger the full suite, unconstrained Vitest spawns 6–10 workers (~750–900 MiB RSS each) and triggers silent OOM `Killed` (exit 137).
+- **Size workers to RAM:** Cap `maxWorkers` by container RAM headroom (`Math.max(1, Math.min(cap, Math.floor((ramMiB - 512) / 850)))`), e.g., 2–4 workers on 3–5 GiB runners.
+- **Avoid low V8 heap caps on multi-worker Vitest:** Never set `NODE_OPTIONS="--max-old-space-size=1024"` (or `<=1536`) in CI jobs running parallel Vitest workers — tight per-process V8 caps cause GC thrashing and OOMs even when container RAM exists; reduce `maxWorkers` instead.
+- **Raise CI `testTimeout` for container contention:** Set `testTimeout: process.env.CI ? 15_000 : 5_000` so synchronous component suites running alongside full CI parallelism do not flake at 5000ms under CPU contention without loosening assertions.
+
 ---
 
 ## 3. Native Tooling Stack: `oxlint` + `tsgo` + Turborepo + `pnpm`

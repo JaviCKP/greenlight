@@ -52,7 +52,7 @@ Load this reference only when the repository uses Python / `pytest`. Covers veri
    END $$;
    ```
 3. **Persistent per-role connection pool:** Keep 1 connection per DB role per worker and execute `RESET ALL;` (not just `RESET ROLE`, so session GUCs like `app.tenant_id` never bleed).
-- **Guardrails:** Never apply durability-off flags outside ephemeral test/CI containers; keep automatic fallback to full flush on sequence/privilege/multi-DB edge cases; explicitly test append-only/audit triggers in a dedicated test since `replica` role bypasses triggers during cleanup.
+- **Guardrails:** Never apply durability-off flags outside ephemeral test/CI containers; keep automatic fallback to full flush on sequence/privilege/multi-DB edge cases, and unconditionally clear in-memory ORM caches (`ContentType.objects.clear_cache()`) plus baseline ID watermarks inside that full-flush fallback so subsequent tests never hit stale-PK `IntegrityError`s. Wrap any test running `REVERSE_SQL`/`FORWARD_SQL`, `MigrationExecutor`, or raw DDL on a shared shard DB in `transaction.atomic()` with `transaction.set_rollback(True)` and assert `before == after` catalog/routine snapshots (or isolate it on a cloned `TEMPLATE` DB) so shard order never corrupts later tests; explicitly test append-only/audit triggers separately since `replica` role bypasses triggers during cleanup.
 
 ### DuckDB / SQLite Inside Parallel Workers
 1. **Cap worker threads (`threads=1`):** DuckDB defaults to host cores (`20 threads × 8 xdist workers = 160 threads` thrashing CPU). Force `threads=1` inside xdist workers.

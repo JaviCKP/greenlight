@@ -614,6 +614,82 @@ jobs:
         self.assertEqual(data["workflows_scanned"], [".github/workflows/ci.yml"])
         self.assertEqual(data["finding_count"], 0)
 
+    def test_v130_ci_matrix_vitest_and_pgvector_rules(self) -> None:
+        wf_yaml = """\
+name: Container & Matrix CI
+on: [push, pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  shard-no-fail-fast:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [0, 1]
+    services:
+      db:
+        image: pgvector/pgvector:pg17
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - run: uv run pytest -m "not web"
+
+  vitest-low-heap:
+    runs-on: ubuntu-latest
+    env:
+      NODE_OPTIONS: "--max-old-space-size=1024"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: npm }
+      - run: npm ci && npx vitest run
+
+  vitest-healthy-heap:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22]
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: npm }
+      - run: npm ci && npx vitest run
+
+  non-test-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "build $MATRIX"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "matrix.yml").write_text(wf_yaml, encoding="utf-8")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = audit_ci.main([str(root), "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+
+            pairs = {(f["job"], f["rule"]) for f in data["findings"]}
+            self.assertIn(("shard-no-fail-fast", "matrix-missing-fail-fast-false"), pairs)
+            self.assertIn(("shard-no-fail-fast", "postgres-without-tmpfs"), pairs)
+            self.assertIn(("vitest-low-heap", "vitest-low-heap-cap"), pairs)
+            self.assertNotIn(("vitest-healthy-heap", "vitest-low-heap-cap"), pairs)
+            self.assertNotIn(("vitest-healthy-heap", "matrix-missing-fail-fast-false"), pairs)
+            self.assertNotIn(("non-test-matrix", "matrix-missing-fail-fast-false"), pairs)
+
 
 class AuditTestsSuiteTests(unittest.TestCase):
     def test_detects_all_antipatterns_and_vitest_partition(self) -> None:
@@ -805,6 +881,58 @@ class AuditTestsSuiteTests(unittest.TestCase):
         with redirect_stderr(err):
             rc = audit_tests.main(["/nonexistent_greenlight_tests_xyz"])
         self.assertEqual(rc, 2)
+
+    def test_v130_vitest_stub_and_django_flush_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bad").mkdir()
+            (root / "good").mkdir()
+            (root / "web").mkdir()
+
+            (root / "bad" / "conftest.py").write_text(
+                "from django.core.management import call_command\n\n"
+                "def reset_db():\n"
+                "    call_command('flush', '--noinput')\n",
+                encoding="utf-8",
+            )
+            (root / "good" / "conftest.py").write_text(
+                "from django.contrib.contenttypes.models import ContentType\n"
+                "from django.core.management import call_command\n\n"
+                "def reset_db():\n"
+                "    call_command('flush', '--noinput')\n"
+                "    ContentType.objects.clear_cache()\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "Env.test.ts").write_text(
+                "import { expect, it, vi } from 'vitest';\n"
+                "vi.stubEnv('API_URL', 'http://localhost');\n"
+                "it('reads env', () => { expect(process.env.API_URL).toBe('http://localhost'); });\n",
+                encoding="utf-8",
+            )
+            (root / "web" / "Global.test.ts").write_text(
+                "import { expect, it, vi } from 'vitest';\n"
+                "vi.stubGlobal('fetch', () => {});\n"
+                "it('stubs global', () => { expect(typeof fetch).toBe('function'); });\n",
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = audit_tests.main([str(root), "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+
+            flush_files = [
+                f["file"]
+                for f in data["findings"]
+                if f["rule"] == "django-flush-without-cache-clear"
+            ]
+            self.assertEqual(flush_files, ["bad/conftest.py"])
+            self.assertEqual(
+                data["vitest_partition"]["dom_isolated_files"],
+                ["web/Env.test.ts", "web/Global.test.ts"],
+            )
+            self.assertEqual(data["vitest_partition"]["dom_shared_files"], [])
 
 
 class GuardrailHookTests(unittest.TestCase):

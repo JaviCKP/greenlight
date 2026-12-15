@@ -20,6 +20,7 @@ Treat slow CI as a bug and attack the **entire critical path** — workflow DAG,
 2. **Never weaken `main` / merge-queue coverage or assertions.** Path filtering and focal/non-race PR checks speed up PR feedback; `main` (and release branches) run the full matrix.
 3. **Never silently hang required status checks.** Pair `paths-filter` with a lightweight `if: always()` aggregator job (`ci-gate`) and point GitHub Branch Protection only to `ci-gate`.
 4. **Refresh shard weights after every major speedup.** Stale `durations.json` files actively slow CI by stranding optimized tests on near-empty shards.
+5. **Protect the focal fast path & diagnose before re-pushing.** Keep transversal CI/harness edits (`.github/workflows/**`, `conftest.py`, `vite.config.*`, impact maps) out of feature PRs when possible so path/impact filters stay fast. For deterministic failures, audit sibling cases locally until green before pushing; reserve `gh run rerun <id> --failed` strictly for verified runner/resource flakes after fixing the resource.
 
 ---
 
@@ -37,10 +38,10 @@ Then inspect recent runs (`gh run list`, `gh run view <id> --log` / per-job wall
 | Layer | What to Inspect in CI + Repo | Classic Red Flags |
 | :--- | :--- | :--- |
 | **1. Harness & Boot Overhead** | Setup steps, test runners, build/browser installs per shard | `npm run build` or `playwright install` inside backend/core jobs; repeated CLI loops; rebuilding Rust/Go/web assets on every shard instead of build-once |
-| **2. DB & Concurrency** | Service containers, test DB config, worker counts | Postgres without `tmpfs`/`fsync=off`/`TEMPLATE`; DuckDB thread oversubscription; 4+ Chromium workers thrashing 2-vCPU runners; `-race` blocking fast PR loop |
+| **2. DB & Concurrency** | Service containers, test DB config, worker counts | Postgres without `tmpfs`/`fsync=off`/`TEMPLATE`; DuckDB thread oversubscription; Vitest/Chromium cgroup OOMs (`availableParallelism()` or low `NODE_OPTIONS` heap caps); `-race` blocking fast PR loop |
 | **3. Core Build & Test Hotspots** | Slowest steps/tests inside critical-path jobs | N+1 SQL, uncached PDF/font/YAML compilation, slow `tsc`/`eslint`, Rust DWARF linking without `mold`/`lld`/`debug = 0`/`cargo-hakari`, Go `-count=1` busting `GOCACHE` |
 | **4. Scheduling & Suite Quality** | Shard max/min ratio, stragglers, flaky reruns | Max/min shard ratio >1.25×; missing LPT (`durations.json`), Playwright `--shard`+`blob`, or `nextest --partition hash:i/n`; brittle magic-count tests breaking PRs |
-| **5. CI Critical Path & Infra** | `needs:` graph, concurrency, caches, path filters, runners | Serial `needs:` blocking core tests at `t=0`; no `cancel-in-progress`; missing `uv`/pnpm/`sccache`/`rust-cache`/BuildKit `zstd`; no `paths-filter`+`ci-gate`; CPU-pegged 2-vCPU runners |
+| **5. CI Critical Path & Infra** | `needs:` graph, concurrency, caches, path filters, runners | Serial `needs:` blocking core tests at `t=0`; no `cancel-in-progress`; missing `uv`/pnpm/`sccache`/`rust-cache`/BuildKit `zstd`; no `paths-filter`+`ci-gate`; CPU-pegged 2-vCPU runners or teardown logs masking failures without `$GITHUB_STEP_SUMMARY` |
 
 ---
 
@@ -67,7 +68,7 @@ Before editing any workflow or test file, present **one prioritized Master Plan*
 ## Step 3: Execute the 5 CI Turbo Levers
 
 1. **Decouple at `t=0` (Zero-Cost Critical-Path Win):** Start core tests, lint (`ruff`/`oxlint`/`golangci-lint --new-from-merge-base=main`), typecheck (`tsgo`/`mypy`), and builds in parallel at `t=0`. Never install Chromium or run `npm build` in non-web jobs. Build once and pass artifacts (`web-dist`, `cargo nextest archive`).
-2. **Balance Shards with LPT / Hash Partitioning:** Target max/min shard time **< 1.25×**. Use `pytest-split` + committed `durations.json` (LPT), Playwright `--shard=i/n` + `fullyParallel: true` + `blob` merge (`actions/download-artifact@v4` `merge-multiple: true`), `gotestsum` + package chunking, or `cargo nextest run --archive-file ... --partition hash:i/n`.
+2. **Balance Shards with LPT / Hash Partitioning:** Target max/min shard time **< 1.25×** with `fail-fast: false` on test matrices (surface all shard errors in one pass) and `$GITHUB_STEP_SUMMARY` failure digests (`if: always()`) so container teardown logs never hide pytest/Vitest tracebacks. Use `pytest-split` + committed `durations.json` (LPT), Playwright `--shard=i/n` + `fullyParallel: true` + `blob` merge (`actions/download-artifact@v4` `merge-multiple: true`), `gotestsum` + package chunking, or `cargo nextest run --archive-file ... --partition hash:i/n`.
 3. **Cache by Content Hash & Cancel Stale Runs:** Enable PR-only `concurrency: cancel-in-progress` (never on `main`). Cache lockfiles (`astral-sh/setup-uv`, `pnpm`/`bun`, `actions/setup-go@v5`), compiler objects (`Swatinem/rust-cache@v2` + `sccache`, Turborepo remote cache), and Docker BuildKit with `compression=zstd`.
 4. **Split PR Focal vs. `main` Full Matrix:** Gate heavy surfaces on PRs with `dorny/paths-filter@v3` (always include `.github/workflows/**` + lockfiles in every filter) and enforce branch protection strictly via a single `ci-gate` aggregator job.
 5. **Upgrade Toolchains & Runners by Measured ROI:** Swap `pip`→`uv`, `eslint`→`oxlint --type-aware`, `tsc`→`tsgo`, `cargo test`→`cargo-nextest` + `mold`/`lld`, and benchmark ARM64 (`ubuntu-24.04-arm`) or NVMe runners (Blacksmith, WarpBuild, Depot) once software bottlenecks are cleared.

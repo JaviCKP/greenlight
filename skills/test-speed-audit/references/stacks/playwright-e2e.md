@@ -70,7 +70,18 @@ export default defineConfig({
 
 ---
 
-## 6. Fast Browser Hygiene (Zero Flakes by Construction)
+## 6. Eliminate Auth / TOTP / MFA Serial Bottlenecks (`storageState` & Per-Worker Actors)
+
+- **Symptom:** Running 5–10 Playwright specs sequentially (`workers: 1`) against one TOTP/MFA-protected user forces a fresh 30s RFC 6238 window sleep on every login (**~3–5 minutes of dead wall time** even with zero failures).
+- **Patterns (zero weakened auth):**
+  1. **Setup project + `storageState`:** Perform real interactive login + MFA verification **once** in `auth.setup.ts`, save cookies/session to `storageState`, and reuse it across independent feature specs (keeping 1–2 dedicated specs for interactive login/MFA verification).
+  2. **Per-spec / per-shard synthetic actors:** Assign distinct synthetic test users across specs or CI shards so specs execute in parallel without sharing TOTP step windows or brute-force rate-limit buckets.
+- **Worker-respawn guardrail:** Persist used TOTP step watermarks `(secret_hash -> last_step)` in a temp file under `os.tmpdir()` rather than in-memory JS `Map`s. When a failing test respawns the Playwright worker, an in-memory map forgets the already-consumed step → `409` replay rejection → retries trip `429` rate limits across all remaining specs.
+- **Single-pass UI refactor discipline:** When changing shared primitives (`Switch`, pickers), navigation tabs, or accessible labels, audit **every** selector across all `e2e/*.spec.ts` files in one sweep and verify 100% pass locally before pushing to CI.
+
+---
+
+## 7. Fast Browser Hygiene (Zero Flakes by Construction)
 
 - **Ban `waitForTimeout` / `time.sleep`:** Always use web-first auto-retrying assertions (`await expect(locator).toBeVisible()`, `page.waitForResponse(...)`, `expect(locator).to_have_text(...)`).
 - **Pre-build frontend once:** Build static assets in one `web-build` job at `t=0` and download `dist/` into browser shards; never run `npm run build` inside test fixtures.

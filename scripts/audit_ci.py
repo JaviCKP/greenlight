@@ -40,8 +40,10 @@ class JobInfo:
     runs_on: str = ""
     needs: list[str] = field(default_factory=list)
     needs_line: int = 0
+    strategy_line: int = 0
     has_matrix: bool = False
     has_shard_matrix: bool = False
+    has_fail_fast_false: bool = False
     services: dict[str, tuple[int, str]] = field(default_factory=dict)
     env_map: dict[str, tuple[str, int]] = field(default_factory=dict)
     steps: list[StepInfo] = field(default_factory=list)
@@ -301,6 +303,12 @@ def _parse_single_job(
                     if sc.startswith("- "):
                         job.needs.append(_unquote(sc[2:].strip()))
         elif key == "strategy":
+            job.strategy_line = ln
+            inline_strategy = _parse_inline_map(val)
+            if inline_strategy.get("matrix"):
+                job.has_matrix = True
+            if inline_strategy.get("fail-fast", "").lower() == "false":
+                job.has_fail_fast_false = True
             for _, sraw in sub:
                 sc = _strip_comment(sraw).strip()
                 if sc.startswith("matrix:"):
@@ -311,6 +319,8 @@ def _parse_single_job(
                     re.I,
                 ):
                     job.has_shard_matrix = True
+                if re.match(r"^fail-fast\s*:\s*false\b", sc, re.I):
+                    job.has_fail_fast_false = True
         elif key == "env":
             for ek, ev in _parse_inline_map(val).items():
                 job.env_map[ek] = (ev, ln)
@@ -628,6 +638,27 @@ def audit_workflow(wf: WorkflowInfo) -> list[Finding]:
                     )
                 )
 
+        # 4b. Test matrix missing fail-fast: false
+        if (
+            job.has_matrix
+            and not job.has_fail_fast_false
+            and re.search(
+                r"\b(?:pytest|playwright\s+test|vitest|go\s+test|cargo\s+(?:test|nextest)|bun\s+test|jest|unittest)\b",
+                all_runs,
+            )
+        ):
+            findings.append(
+                Finding(
+                    rule="matrix-missing-fail-fast-false",
+                    severity="medium",
+                    file=wf.path,
+                    line=job.strategy_line or job.line,
+                    job=job_id,
+                    message=f"Matrix test job `{job_id}` omits `fail-fast: false`.",
+                    fix="Add `fail-fast: false` under `strategy:` so one shard failure does not cancel sibling shards before all errors surface.",
+                )
+            )
+
         # Heavy suite hint for paths-filter check
         if re.search(
             r"\b(?:docker\s+build|build-push-action|playwright|cargo\s+(?:build|test|nextest))\b",
@@ -865,8 +896,8 @@ def _audit_job_caches_and_footguns(
 
     # 5f. Postgres service container without tmpfs / fsync=off
     for svc_name, (svc_line, svc_body) in job.services.items():
-        if "postgres" in svc_name.lower() or "image: postgres" in svc_body.lower():
-            low_body = svc_body.lower()
+        low_body = svc_body.lower()
+        if "postgres" in svc_name.lower() or "image: postgres" in low_body or "pgvector" in low_body:
             if "tmpfs" not in low_body and "fsync=off" not in low_body:
                 findings.append(
                     Finding(
@@ -877,6 +908,41 @@ def _audit_job_caches_and_footguns(
                         job=job.job_id,
                         message=f"Postgres service `{svc_name}` in job `{job.job_id}` is disk-backed without `tmpfs` or `fsync=off`.",
                         fix="Mount `--tmpfs /var/lib/postgresql/data:rw,size=1g` and pass `-c fsync=off -c synchronous_commit=off -c full_page_writes=off` in ephemeral CI service containers.",
+                    )
+                )
+
+    # 5g. Vitest with low V8 heap cap in container runners
+    if re.search(r"\bvitest\b", all_runs):
+        node_opts = env_merged.get("NODE_OPTIONS")
+        if node_opts:
+            heap_match = re.search(r"--max-old-space-size=(\d+)", node_opts[0])
+            if heap_match and int(heap_match.group(1)) <= 1536:
+                findings.append(
+                    Finding(
+                        rule="vitest-low-heap-cap",
+                        severity="medium",
+                        file=wf.path,
+                        line=node_opts[1],
+                        job=job.job_id,
+                        message=f"Job `{job.job_id}` caps `NODE_OPTIONS` heap at `--max-old-space-size={heap_match.group(1)}` while running `vitest`.",
+                        fix="Drop the low `--max-old-space-size` cap and size Vitest `maxWorkers` to container RAM headroom instead (tight heap limits across parallel workers cause GC thrashing and OOM Killed).",
+                    )
+                )
+        for step in job.steps:
+            inline_heap = re.search(
+                r"NODE_OPTIONS=[^\n]*--max-old-space-size=(\d+)",
+                _active_shell_lines(step.run),
+            )
+            if inline_heap and int(inline_heap.group(1)) <= 1536:
+                findings.append(
+                    Finding(
+                        rule="vitest-low-heap-cap",
+                        severity="medium",
+                        file=wf.path,
+                        line=step.run_line or step.line,
+                        job=job.job_id,
+                        message=f"Job `{job.job_id}` sets inline `NODE_OPTIONS` heap cap `--max-old-space-size={inline_heap.group(1)}` for `vitest`.",
+                        fix="Drop the tight `--max-old-space-size` cap and size Vitest `maxWorkers` to container RAM headroom instead.",
                     )
                 )
 

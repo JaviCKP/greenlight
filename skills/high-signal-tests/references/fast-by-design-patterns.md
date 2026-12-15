@@ -48,3 +48,4 @@ Load this reference when writing new test suites or refactoring slow fixture arc
 - **Never sleep:** Replace `time.sleep(1)` / `page.wait_for_timeout(1000)` with event/condition waits (`Condition.wait`, Playwright web-first `expect(locator)` assertions, or polling helper with short 20ms interval and clear failure message).
 - **Freeze clocks explicitly:** Pass a `clock` callable or use `freezegun`/`vi.useFakeTimers()` (restored in `afterEach`) so tests never fail at midnight, month-end, or DST transitions.
 - **Unique ephemeral ports & paths:** Always bind test servers to port `0` (`127.0.0.1:0`) and isolate file writes inside `tmp_path` / worker temp dirs so `pytest -n auto` works from commit #1.
+- **Reusable E2E auth (`storageState`) or per-spec actors:** Never repeat 30s-window MFA/TOTP logins across every E2E spec on a single shared user; authenticate once in setup (`storageState`) or give each spec/shard its own synthetic actor.

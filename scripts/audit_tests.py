@@ -68,7 +68,7 @@ REGISTRY_IDENT_RE = re.compile(
 JS_FIXED_SLEEP_RE = re.compile(r"\b(?:waitForTimeout|wait_for_timeout)\s*\(")
 JS_BROWSER_LAUNCH_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 JS_VITEST_MOCK_RE = re.compile(
-    r"\b(?:vi\.(?:mock|doMock|resetModules)|jest\.mock)\s*\("
+    r"\b(?:vi\.(?:mock|doMock|resetModules|stubEnv|stubGlobal)|jest\.mock)\s*\("
 )
 JS_SKIP_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(")
 JS_BRITTLE_COUNT_RE = re.compile(
@@ -270,6 +270,7 @@ class _PythonTestVisitor(ast.NodeVisitor):
         self._in_autouse_fixture = False
         self._imported_popen = False
         self._imported_sleep_names: set[str] = set()
+        self._has_clear_cache = "clear_cache" in "\n".join(lines)
 
     def _add(
         self, rule: str, severity: str, line: int, message: str, fix: str
@@ -476,6 +477,23 @@ class _PythonTestVisitor(ast.NodeVisitor):
                 node.lineno,
                 "`tmp_path_factory.mktemp(...)` called inside an `autouse=True` fixture in `conftest.py`.",
                 "Create temp directories lazily on demand or scope them to worker/session to avoid per-test filesystem storms.",
+            )
+
+        if (
+            self.is_conftest
+            and not self._has_clear_cache
+            and chain
+            and chain[-1] == "call_command"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "flush"
+        ):
+            self._add(
+                "django-flush-without-cache-clear",
+                "medium",
+                node.lineno,
+                "`call_command('flush', ...)` in `conftest.py` without clearing Django ORM caches (`clear_cache()`).",
+                "Call `ContentType.objects.clear_cache()` and drop cached baseline ID watermarks after full flush so shard tests do not hit stale-PK `IntegrityError`s.",
             )
 
         if (
@@ -857,7 +875,7 @@ def format_report(data: dict[str, Any]) -> str:
         )
         iso_pct = round(100.0 - vp["dom_shared_pct"], 1)
         lines.append(
-            f"  - dom-shared   (isolate: false candidates): {vp['dom_shared_count']} files ({vp['dom_shared_pct']}%) — no vi.mock/vi.doMock/vi.resetModules/jest.mock"
+            f"  - dom-shared   (isolate: false candidates): {vp['dom_shared_count']} files ({vp['dom_shared_pct']}%) — no vi.mock/vi.doMock/vi.resetModules/vi.stubEnv/vi.stubGlobal/jest.mock"
         )
         lines.append(
             f"  - dom-isolated (keep isolate: true):        {vp['dom_isolated_count']} files ({iso_pct}%) — uses module mocks"
