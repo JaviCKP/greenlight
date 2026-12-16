@@ -8,10 +8,32 @@ Load this reference only when the repository uses Go.
 
 - **Symptom:** CI scripts or Makefiles hardcode `go test -count=1 ./...` globally, forcing Go to re-execute every unchanged package on every run.
 - **Why it hurts:** Go natively caches successful package test results in `GOCACHE` keyed by source files, test files, environment variables read via `os.Getenv`, and files opened by tests. Hardcoding `-count=1` destroys incremental speedups and usually masks **polluted shared state**.
+- **GitHub Actions immutable-cache gotcha (`actions/setup-go`):** `actions/setup-go`'s built-in cache keys **both** `GOMODCACHE` and `GOCACHE` on an immutable `go.sum` hash. Once that key is saved, GitHub Actions never overwrites it — so newly computed `go test` results are **never persisted** across commits unless `go.sum` changes!
 - **Fix:**
-  1. Remove global `-count=1` from default CI and local `make test` targets; preserve `GOCACHE` via `actions/setup-go@v7` (`cache: true`).
-  2. Fix shared-state tests with isolated temp dirs (`t.TempDir()`) and isolated DBs so test results are deterministic and cacheable.
-  3. Reserve `-count=1` strictly for targeted flake reproduction (`go test -count=10 -race ./pkg/suspect`).
+  1. Remove global `-count=1` from default CI and local `make test` targets.
+  2. In GitHub Actions, split **immutable `GOMODCACHE`** (`go-mod-<os>-<go.sum>`) from a **rolling per-job `GOCACHE`** keyed with `github.run_id` + `restore-keys:` so fresh test cache entries actually persist from run to run:
+     ```yaml
+     - uses: actions/setup-go@v7
+       with:
+         go-version-file: go.mod
+         cache: false # Manage GOMODCACHE and rolling GOCACHE separately below
+     - name: Cache GOMODCACHE (immutable per go.sum)
+       uses: actions/cache@v6
+       with:
+         path: ~/go/pkg/mod
+         key: go-mod-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+         restore-keys: go-mod-${{ runner.os }}-
+     - name: Cache GOCACHE (rolling per job so go test results persist)
+       uses: actions/cache@v6
+       with:
+         path: ~/.cache/go-build
+         key: go-build-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}
+         restore-keys: |
+           go-build-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/go.sum') }}-
+           go-build-${{ runner.os }}-${{ github.job }}-
+     ```
+  3. Fix shared-state tests with isolated temp dirs (`t.TempDir()`) and isolated DBs so test results are deterministic and cacheable.
+  4. Reserve `-count=1` strictly for targeted flake reproduction (`go test -count=10 -race ./pkg/suspect`).
 
 ---
 

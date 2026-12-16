@@ -54,12 +54,14 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "go-test-count-1": (12.0, 20.0, 1.5),
     "cargo-incremental-with-sccache": (12.0, 20.0, 2.0),
     "missing-rust-cache": (10.0, 18.0, 2.5),
+    "duplicate-rust-cache": (5.0, 10.0, 0.8),
     "pip-without-uv-or-cache": (10.0, 18.0, 1.2),
     "postgres-without-tmpfs": (6.0, 12.0, 1.5),
     "unsharded-playwright": (7.0, 12.0, 3.0),
     "missing-paths-filter": (5.0, 10.0, 2.0),
     "missing-node-cache": (6.0, 12.0, 0.8),
     "missing-uv-cache": (5.0, 10.0, 0.8),
+    "uv-cache-prunes-wheels": (4.0, 8.0, 1.0),
     "missing-go-cache": (6.0, 12.0, 1.0),
     "go-cache-disabled": (6.0, 12.0, 1.0),
     "gitlab-missing-cache": (6.0, 12.0, 1.0),
@@ -114,6 +116,7 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "/pom.xml",
     "/build.gradle*",
     "**/vitest.config.*",
+    "**/vite.config.*",
     "**/playwright.config.*",
     "**/jest.config.*",
     "**/.config/nextest.toml",
@@ -412,6 +415,7 @@ def compute_scorecard(
         "ci_score": ci_score,
         "test_score": test_score,
         "est_minutes_saved_per_pr": round(est_ci_minutes_saved, 1),
+        "vitest_browser_mode": bool(test_data.get("vitest_browser_mode")),
         "ci_findings": ci_data.get("finding_count", 0),
         "ci_counts_by_severity": ci_counts,
         "test_findings": test_data.get("finding_count", 0),
@@ -530,10 +534,17 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     vp = tests["vitest_partition"]
     if vp["total_js_ts_files"] > 0:
         iso_pct = round(100.0 - vp["dom_shared_pct"], 1)
-        lines.append(
-            f"Vitest:    dom-shared {vp['dom_shared_count']}/{vp['total_js_ts_files']} ({vp['dom_shared_pct']}%) isolate:false candidates | "
-            f"dom-isolated {vp['dom_isolated_count']} ({iso_pct}%)"
-        )
+        if tests.get("vitest_browser_mode") or vp.get("vitest_browser_mode"):
+            lines.append(
+                f"Vitest:    dom-shared {vp['dom_shared_count']}/{vp['total_js_ts_files']} ({vp['dom_shared_pct']}%) | "
+                f"dom-isolated {vp['dom_isolated_count']} ({iso_pct}%) — "
+                "Vitest Browser Mode detected — isolate:false gains are typically smaller (~1.1-1.3x) than jsdom/happy-dom (2x-7x); check vite optimizeDeps caching first"
+            )
+        else:
+            lines.append(
+                f"Vitest:    dom-shared {vp['dom_shared_count']}/{vp['total_js_ts_files']} ({vp['dom_shared_pct']}%) isolate:false candidates | "
+                f"dom-isolated {vp['dom_isolated_count']} ({iso_pct}%)"
+            )
 
     if "ci_history" in data:
         h = data["ci_history"]

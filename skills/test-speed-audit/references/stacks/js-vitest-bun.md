@@ -97,6 +97,13 @@ export default defineConfig({
 - **Avoid low V8 heap caps on multi-worker Vitest:** Never set `NODE_OPTIONS="--max-old-space-size=1024"` (or `<=1536`) in CI jobs running parallel Vitest workers — tight per-process V8 caps cause GC thrashing and OOMs even when container RAM exists; reduce `maxWorkers` instead.
 - **Raise CI `testTimeout` for container contention:** Set `testTimeout: process.env.CI ? 15_000 : 5_000` so synchronous component suites running alongside full CI parallelism do not flake at 5000ms under CPU contention without loosening assertions.
 
+### Vitest Browser Mode (`@vitest/browser` / `@vitest/browser-playwright`)
+- **Empirical expectation vs. `jsdom`/`happy-dom`:** While `dom-shared` with `isolate: false` routinely delivers **2.4×–7.3×** in `jsdom`/`happy-dom` suites, **Vitest Browser Mode** (`browser: { enabled: true }` running real Chromium via `@vitest/browser-playwright`) is dominated by real browser page/context lifecycle and Vite pre-bundling. Empirical benchmarks (e.g., Svelte/WebGL component suites) show `--no-isolate` yields much smaller gains (**~1.1×–1.3×**, e.g. `48.36s → 41.26s`, 1.17×).
+- **What actually moves the needle in Browser Mode:**
+  1. **Check Vite `optimizeDeps` caching first:** Ensure `optimizeDeps.include` covers dynamic/lazy imports so Vite does not re-bundle and trigger mid-run browser page reloads.
+  2. **Avoid over-investing in `isolate: false` refactors before benchmarking:** Measure `vitest run --no-isolate` on a representative slice first before restructuring shared browser state.
+  3. **Shard across runners (`--shard`)** and right-size Chromium instances to container RAM/vCPU headroom rather than relying solely on isolation toggles.
+
 ---
 
 ## 3. Native Tooling Stack: `oxlint` + `tsgo` + Turborepo + `pnpm`

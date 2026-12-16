@@ -17,15 +17,15 @@ Load this reference when editing `.github/workflows/*.yml` to decouple jobs at `
     merge_group:
 
   concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-    cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
   jobs:
     core:
       runs-on: ubuntu-latest
       timeout-minutes: 15   # Always set (~2x p95) — default is 360m (6h)!
   ```
-- **Guardrail:** Never cancel `main`, `merge_group`, or deployment runs mid-flight.
+- **Guardrail:** Always fall back to `github.run_id` (not `github.ref`) for non-PR events! GitHub Actions only keeps 1 running + 1 pending run per concurrency group even with `cancel-in-progress: false`, so sharing `github.ref` on `main`, `merge_group`, or `workflow_dispatch` still cancels the queued 2nd run when a 3rd push arrives while the 1st is running. Using `github.run_id` gives every non-PR run its own unique group while still cancelling superseded PR runs.
 
 ---
 
@@ -170,10 +170,11 @@ rust-test:
       with: { name: nextest-archive }
     - run: cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --partition hash:${{ matrix.shard }}/4
 ```
-*Guardrail:* Add one fast `cargo test --doc` job because `cargo-nextest` skips doctests.
+*Guardrail:* Add one fast `cargo test --doc` job because `cargo-nextest` skips doctests. Also note that `actions-rust-lang/setup-rust-toolchain` invokes `Swatinem/rust-cache` automatically by default (`cache: true`) — set `cache: false` on `setup-rust-toolchain` if you also add an explicit `Swatinem/rust-cache` step, otherwise cache restore/save runs twice.
 
-### Go: `GOCACHE` + Parallel `-race` + Incremental `golangci-lint` v2
-- Enable `actions/setup-go@v7` with `cache: true` and **drop global `-count=1`** so unchanged packages hit `GOCACHE`.
+### Go: Rolling `GOCACHE` + Supply-Chain Cache Isolation + Parallel `-race` + Incremental `golangci-lint` v2
+- **Split immutable `GOMODCACHE` from rolling `GOCACHE` when dropping `-count=1`:** `actions/setup-go`'s built-in cache keys both `GOMODCACHE` and `GOCACHE` on an immutable `go.sum` hash, so once saved it never writes newly computed `go test` cache entries unless `go.sum` changes. Pair dropping `-count=1` with a rolling per-job `GOCACHE` (`go-build-<os>-<job>-<go.sum>-${{ github.run_id }}` with `restore-keys:` falling back to prior runs) separate from immutable `GOMODCACHE` (`go-mod-<os>-<go.sum>`).
+- **Supply-chain cache-poisoning nuance (`cache: false`):** Repos that publish release binaries, Docker images, or packages sometimes intentionally set `cache: false` to prevent PR-to-release GitHub Actions cache poisoning. Before removing `cache: false`, check whether the workflow publishes artifacts; if isolation is required, keep release workflows uncached and enable caches on CI jobs with write-restriction to `main` (`save-if: github.ref == 'refs/heads/main'`) or isolated non-release cache keys.
 - Run fast non-race `gotestsum --junitfile junit.xml --format testname -- -shuffle=on ./...` at `t=0` in parallel with a dedicated `-race` job (full repo on `main` & `merge_group`).
 - Run `golangci-lint run --new-from-merge-base=main` on PRs (checkout with `fetch-depth: 0`).
 

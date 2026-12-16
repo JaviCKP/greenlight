@@ -696,6 +696,17 @@ MERGE_GROUP_UNIQUE_GROUP_RE = re.compile(
     r"(?:github\.ref\b|github\.head_ref\b|github\.sha\b|github\.run_id\b|merge_group\b)",
     re.I,
 )
+MERGE_GROUP_PATHS_GUARD_RE = re.compile(
+    r"""(?:\bmerge_group\b|github\.event_name\s*[!=]=\s*['"]pull_request['"])""",
+)
+HEAVY_PY_WHEEL_RE = re.compile(
+    r"\b(?:torch|torchvision|torchaudio|tensorflow|ray|scipy|pandas|polars|numpy|playwright|opencv(?:-python(?:-headless)?)?)\b",
+    re.I,
+)
+UV_INSTALL_LINE_RE = re.compile(
+    r"\b(?:uv\s+(?:pip\s+install|sync|add|tool\s+install|run\b[^\n]*--with)|pip3?\s+install)\b",
+    re.I,
+)
 
 EOL_ACTIONS: dict[str, tuple[int, str]] = {
     "actions/checkout": (3, "actions/checkout@v7"),
@@ -866,7 +877,7 @@ def _workflow_has_ci_work(
             return True
         if re.search(r"\b(?:pytest|cargo|go\s+test|vitest|jest|playwright|mypy|ruff|oxlint|tsc|tsgo|eslint|docker\s+build)\b", runs, re.I):
             return True
-        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-uv", "setup-bun", "rust-cache", "build-push-action")):
+        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-uv", "setup-bun", "setup-rust-toolchain", "rust-cache", "build-push-action")):
             return True
     return False
 
@@ -892,7 +903,7 @@ def audit_workflow(
                     line=1,
                     job="(workflow)",
                     message="PR workflow lacks top-level `concurrency:` with `cancel-in-progress`.",
-                    fix="Add `concurrency: { group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}, cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }} }`.",
+                    fix="Add `concurrency: { group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}, cancel-in-progress: ${{ github.event_name == 'pull_request' }} }` (using `github.run_id` for non-PR events prevents queued `main`/`merge_group`/`workflow_dispatch` runs from evicting each other when a 3rd push arrives).",
                 )
             )
         elif not wf.has_cancel_in_progress:
@@ -904,7 +915,7 @@ def audit_workflow(
                     line=wf.concurrency_line,
                     job="(workflow)",
                     message="`concurrency:` block does not enable `cancel-in-progress` for PR runs.",
-                    fix="Set `cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}` inside `concurrency:`.",
+                    fix="Set `group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}` and `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` inside `concurrency:` so PR runs cancel stale commits while queued `main`/`merge_group` runs never evict each other.",
                 )
             )
 
@@ -925,9 +936,9 @@ def audit_workflow(
                     job="(workflow)",
                     message=(
                         f"Workflow triggers on `merge_group` with `cancel-in-progress` enabled, and `concurrency.group` "
-                        f"(`{wf.concurrency_group_raw or '(static)'}`) does not include a unique merge-group key (`github.ref`/`github.sha`)."
+                        f"(`{wf.concurrency_group_raw or '(static)'}`) does not include a unique merge-group key (`github.run_id`/`github.ref`/`github.sha`)."
                     ),
-                    fix="Include `${{ github.ref }}` in `concurrency.group` or guard `cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}`.",
+                    fix="Use `group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}` and `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` so `merge_group` and `main` runs never cancel or evict each other.",
                 )
             )
 
@@ -950,7 +961,10 @@ def audit_workflow(
         for s in _expand_job_steps(job, composite_actions)
     ):
         jobs_section = wf.raw_text.split("jobs:", 1)[-1]
-        if "merge_group" not in jobs_section and "github.event_name == 'pull_request'" not in jobs_section:
+        jobs_section_active = "\n".join(
+            _strip_comment(line) for line in jobs_section.splitlines()
+        )
+        if not MERGE_GROUP_PATHS_GUARD_RE.search(jobs_section_active):
             findings.append(
                 Finding(
                     rule="merge-group-paths-filter-guard",
@@ -958,8 +972,8 @@ def audit_workflow(
                     file=wf.path,
                     line=1,
                     job="(workflow)",
-                    message="Workflow uses `paths-filter` with `merge_group` without explicitly handling `github.event_name == 'merge_group'`.",
-                    fix="Force full matrix on `merge_group` (`if: github.event_name == 'merge_group' || github.event_name == 'push' || needs.changes.outputs.X == 'true'`).",
+                    message="Workflow uses `paths-filter` with `merge_group` without explicitly handling `github.event_name == 'merge_group'` (or `github.event_name != 'pull_request'`).",
+                    fix="Force full matrix on `merge_group` (`if: github.event_name != 'pull_request' || needs.changes.outputs.X == 'true'` or `github.event_name == 'merge_group' || github.event_name == 'push' || ...`).",
                 )
             )
 
@@ -1281,11 +1295,11 @@ def _audit_job_caches_and_footguns(
                     line=pip_step.run_line or pip_step.line,
                     job=job.job_id,
                     message=f"Job `{job.job_id}` runs `pip install` {detail}.",
-                    fix="Switch to `astral-sh/setup-uv@v10` (caching enabled by default) + `uv sync --frozen` (5x-20x faster installs) or enable `cache: pip` on `actions/setup-python@v7`.",
+                    fix="Switch to `astral-sh/setup-uv@v7+` (e.g. `@v10`, caching enabled by default; set `prune-cache: false` on `@v5`/`@v6` for prebuilt ML/binary wheels and pass `cache-dependency-glob` if `uv.lock` is in a subdirectory) + `uv sync --frozen` (5x-20x faster installs), or enable `cache: pip` on `actions/setup-python@v7`.",
                 )
             )
 
-    # 5b. uv used without cache — ONLY on legacy setup-uv@v1..v4 where enable-cache defaulted to false
+    # 5b. uv used without cache (v1..v4) & v5/v6 prune-cache wheel-stripping gotcha
     setup_uv = next(
         (s for s in expanded_steps if "setup-uv" in s.uses.lower()), None
     )
@@ -1304,6 +1318,33 @@ def _audit_job_caches_and_footguns(
                     fix="Upgrade to `astral-sh/setup-uv@v10` (enables `enable-cache: auto` by default) or set `enable-cache: true`.",
                 )
             )
+        prune_val = setup_uv.with_map.get("prune-cache", "").strip().lower()
+        if uv_major in {5, 6} and ec != "false" and prune_val != "false":
+            joined_runs = re.sub(r"\\\s*\n\s*", " ", all_runs)
+            matched_wheels: list[str] = []
+            for rline in joined_runs.splitlines():
+                if UV_INSTALL_LINE_RE.search(rline):
+                    for wm in HEAVY_PY_WHEEL_RE.finditer(rline):
+                        tok = wm.group(0).lower()
+                        if tok not in matched_wheels:
+                            matched_wheels.append(tok)
+            if matched_wheels:
+                wheels_preview = ", ".join(matched_wheels[:4])
+                uv_line = setup_uv.line if setup_uv in job.steps else job.line
+                findings.append(
+                    Finding(
+                        rule="uv-cache-prunes-wheels",
+                        severity="medium",
+                        file=wf.path,
+                        line=uv_line,
+                        job=job.job_id,
+                        message=(
+                            f"Job `{job.job_id}` uses `setup-uv@v{uv_major}` with default `prune-cache: true` "
+                            f"while installing prebuilt binary/ML wheels ({wheels_preview}); `uv cache prune --ci` strips downloaded PyPI wheels before saving the cache."
+                        ),
+                        fix="Add `prune-cache: false` to `astral-sh/setup-uv` or upgrade to `astral-sh/setup-uv@v7+` (and set `cache-dependency-glob` if `uv.lock` is in a subdirectory).",
+                    )
+                )
 
     # 5c. Node / pnpm / bun missing cache
     setup_node = next(
@@ -1347,7 +1388,11 @@ def _audit_job_caches_and_footguns(
     setup_go = next(
         (s for s in expanded_steps if "actions/setup-go" in s.uses.lower()), None
     )
-    if setup_go is not None and setup_go.with_map.get("cache", "").lower() == "false":
+    if (
+        setup_go is not None
+        and setup_go.with_map.get("cache", "").lower() == "false"
+        and not has_any_cache
+    ):
         findings.append(
             Finding(
                 rule="go-cache-disabled",
@@ -1356,7 +1401,7 @@ def _audit_job_caches_and_footguns(
                 line=setup_go.line,
                 job=job.job_id,
                 message=f"Job `{job.job_id}` explicitly disables Go module/build cache (`cache: false`).",
-                fix="Remove `cache: false` on `actions/setup-go@v7` so `GOMODCACHE` and `GOCACHE` persist across runs.",
+                fix="Check whether `cache: false` was set intentionally for supply-chain cache-poisoning isolation (e.g., release/publish binaries or images); if not, enable `actions/setup-go@v7` caching (or split immutable `GOMODCACHE` + rolling `GOCACHE`). If isolation is needed, keep release workflows uncached and restrict CI cache writes to `main` (`save-if: github.ref == 'refs/heads/main'`) or separate non-release cache keys.",
             )
         )
     elif re.search(r"\bgo\s+(?:test|build)\b", all_runs) and setup_go is None and not has_any_cache and not is_release_job:
@@ -1384,22 +1429,65 @@ def _audit_job_caches_and_footguns(
                     line=step.run_line or step.line,
                     job=job.job_id,
                     message=f"Job `{job.job_id}` passes `-count=1` to `go test`, busting `GOCACHE` on every package.",
-                    fix="Drop global `-count=1` and let Go's test result cache skip unchanged packages (use `-count=1` only on targeted flake reproduction runs).",
+                    fix="Drop global `-count=1` and pair with a rolling per-job `GOCACHE` key (`go-build-<os>-<job>-<go.sum>-${{ github.run_id }}` with `restore-keys:` falling back to prior runs) separate from immutable `GOMODCACHE` (`go-mod-<os>-<go.sum>`), since `actions/setup-go` keys both on immutable `go.sum` and won't persist new test cache entries otherwise. Reserve `-count=1` for targeted flake repros.",
                 )
             )
             break
 
-    # 5e. Rust cache & CARGO_INCREMENTAL=1 + sccache footgun (uses general cache detection!)
+    # 5e. Rust cache, duplicate-rust-cache & CARGO_INCREMENTAL=1 + sccache footgun
     runs_cargo = bool(re.search(r"\bcargo\s+(?:test|nextest|build|check|clippy)\b", all_runs))
     uses_sccache = (
         any("sccache" in u for u in all_uses)
         or bool(re.search(r"\bsccache\b", all_runs))
         or any("sccache" in v.lower() for v, _ in env_merged.values())
     )
-    # Also respect Depot/self-hosted persistent runners or any cache action/input
+    setup_rust_toolchain_steps = [
+        s
+        for s in expanded_steps
+        if "actions-rust-lang/setup-rust-toolchain" in s.uses.lower()
+    ]
+    setup_rust_toolchain_cached = next(
+        (
+            s
+            for s in setup_rust_toolchain_steps
+            if s.with_map.get("cache", "").strip().lower() not in {"false", "0", "off"}
+        ),
+        None,
+    )
+    swatinem_rust_cache_step = next(
+        (s for s in expanded_steps if "swatinem/rust-cache" in s.uses.lower()),
+        None,
+    )
+    if setup_rust_toolchain_cached is not None and swatinem_rust_cache_step is not None:
+        dup_line = (
+            swatinem_rust_cache_step.line
+            if swatinem_rust_cache_step in job.steps
+            else (
+                setup_rust_toolchain_cached.line
+                if setup_rust_toolchain_cached in job.steps
+                else job.line
+            )
+        )
+        findings.append(
+            Finding(
+                rule="duplicate-rust-cache",
+                severity="medium",
+                file=wf.path,
+                line=dup_line,
+                job=job.job_id,
+                message=(
+                    f"Job `{job.job_id}` uses both `actions-rust-lang/setup-rust-toolchain` "
+                    "(which invokes `Swatinem/rust-cache` by default via `cache: true`) and an explicit `Swatinem/rust-cache` step, causing double cache restore/save overhead."
+                ),
+                fix="Add `cache: false` to `actions-rust-lang/setup-rust-toolchain` (or remove the redundant `Swatinem/rust-cache` step).",
+            )
+        )
+
+    # Also respect Depot/self-hosted persistent runners, setup-rust-toolchain default cache, or any cache action/input
     has_rust_caching = (
         has_any_cache
         or uses_sccache
+        or setup_rust_toolchain_cached is not None
         or "depot-" in job.runs_on.lower()
     )
 

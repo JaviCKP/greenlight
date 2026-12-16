@@ -70,6 +70,16 @@ JS_BROWSER_LAUNCH_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 JS_VITEST_MOCK_RE = re.compile(
     r"\b(?:vi\.(?:mock|doMock|resetModules|stubEnv|stubGlobal)|jest\.mock)\s*\("
 )
+VITEST_CONFIG_FILE_RE = re.compile(
+    r"^(?:vitest|vite)\.(?:config|workspace)\.(?:[cm]?[tj]s)$", re.I
+)
+VITEST_BROWSER_PKG_RE = re.compile(
+    r"@vitest/browser(?:-[a-z0-9-]+)?\b", re.I
+)
+VITEST_BROWSER_ENABLED_RE = re.compile(
+    r"\bbrowser\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\benabled\s*:\s*true\b",
+    re.S,
+)
 JS_SKIP_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(")
 JS_BRITTLE_COUNT_RE = re.compile(
     r"\bexpect\s*\(\s*([^)\n]+?)\.length\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(\d+)\s*\)"
@@ -786,9 +796,51 @@ def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
     return root, collected
 
 
+def detect_vitest_browser_mode(root: Path) -> bool:
+    """Detect Vitest Browser Mode (`@vitest/browser*` or `browser: { enabled: true }`)."""
+    if not root.is_dir():
+        return False
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS)
+        current = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname == "package.json":
+                raw = _safe_read(current / fname)
+                if not raw:
+                    continue
+                try:
+                    pkg = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(pkg, dict):
+                    for sec in (
+                        "dependencies",
+                        "devDependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                    ):
+                        deps = pkg.get(sec)
+                        if isinstance(deps, dict):
+                            for dep_name in deps:
+                                low = str(dep_name).lower()
+                                if low == "@vitest/browser" or low.startswith(
+                                    "@vitest/browser-"
+                                ):
+                                    return True
+            elif VITEST_CONFIG_FILE_RE.match(fname):
+                raw = _safe_read(current / fname)
+                if not raw:
+                    continue
+                cleaned = _strip_c_style_comments(raw)
+                if VITEST_BROWSER_PKG_RE.search(cleaned) or VITEST_BROWSER_ENABLED_RE.search(cleaned):
+                    return True
+    return False
+
+
 def audit_tests(target: Path) -> dict[str, Any]:
     started = time.perf_counter()
     root, test_files = _collect_test_files(target)
+    vitest_browser_mode = detect_vitest_browser_mode(root)
 
     scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "rust": 0}
     findings: list[Finding] = []
@@ -831,6 +883,11 @@ def audit_tests(target: Path) -> dict[str, Any]:
 
     total_js = len(dom_isolated) + len(dom_shared)
     shared_pct = round((len(dom_shared) / total_js) * 100.0, 1) if total_js else 0.0
+    est_isolate_speedup = (
+        ("1.1x-1.3x" if vitest_browser_mode else "2x-7x")
+        if len(dom_shared) > 0
+        else None
+    )
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
@@ -840,11 +897,14 @@ def audit_tests(target: Path) -> dict[str, Any]:
         "finding_count": len(findings),
         "counts_by_severity": counts,
         "findings": [asdict(f) for f in findings],
+        "vitest_browser_mode": vitest_browser_mode,
         "vitest_partition": {
             "total_js_ts_files": total_js,
             "dom_isolated_count": len(dom_isolated),
             "dom_shared_count": len(dom_shared),
             "dom_shared_pct": shared_pct,
+            "vitest_browser_mode": vitest_browser_mode,
+            "est_isolate_speedup": est_isolate_speedup,
             "dom_isolated_files": dom_isolated,
             "dom_shared_files": dom_shared,
         },
@@ -881,9 +941,14 @@ def format_report(data: dict[str, Any]) -> str:
             f"  - dom-isolated (keep isolate: true):        {vp['dom_isolated_count']} files ({iso_pct}%) — uses module mocks"
         )
         if vp["dom_shared_count"] > 0:
-            lines.append(
-                "  -> Split via Vitest `test.projects` and prove with `--sequence.shuffle.files` x2."
-            )
+            if data.get("vitest_browser_mode") or vp.get("vitest_browser_mode"):
+                lines.append(
+                    "  -> Vitest Browser Mode detected — isolate:false gains are typically smaller (~1.1-1.3x) than jsdom/happy-dom (2x-7x); check vite optimizeDeps caching first."
+                )
+            else:
+                lines.append(
+                    "  -> Split via Vitest `test.projects` and prove with `--sequence.shuffle.files` x2."
+                )
 
     findings = data["findings"]
     counts = data["counts_by_severity"]

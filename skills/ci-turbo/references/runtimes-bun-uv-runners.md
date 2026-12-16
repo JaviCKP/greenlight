@@ -25,7 +25,7 @@ In monorepos and large codebases, skipping tests untouched by a PR's dependency 
 
 | Stack | Upgrade | Expected Speedup | Migration Risk | When to Adopt | Key Caveat / Guardrail |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **Python** | `pip`/`poetry` → **`uv`** (`astral-sh/setup-uv@v10`) | 5×–20× install/venv | Very low | Always (CI + local) | `setup-uv@v5+` enables `enable-cache: auto` by default; use `uv sync --frozen` |
+| **Python** | `pip`/`poetry` → **`uv`** (`astral-sh/setup-uv@v10`) | 5×–20× install/venv | Very low | Always (CI + local) | `setup-uv@v5+` enables `enable-cache: auto` by default; **gotcha:** `@v5`/`@v6` default `prune-cache: true` (`uv cache prune --ci`), which strips downloaded prebuilt PyPI wheels (`torch`, `tensorflow`, `ray`, `scipy`, `numpy`, etc.) before saving — set `prune-cache: false` or upgrade to `astral-sh/setup-uv@v7+`, and pass explicit `cache-dependency-glob` when `uv.lock` is in a subdirectory. Use `uv sync --frozen` |
 | **Python** | `flake8`/`black`/`isort` → **`ruff`** | 10×–50× lint/format | Very low | Always | Pin `ruff` version in lockfile for deterministic rules |
 | **Python** | `jsonschema` → **`jsonschema-rs`** | 3×–10× validation | Very low | Schema/contract-heavy suites | Verify draft version & custom format checkers |
 | **TS / JS** | `eslint` → **`oxlint --type-aware`** (`oxlint-tsgolint`) | 10×–20× lint | Low | Always as fast first-pass gate (built-in `vitest` rules) | Keep tiny ESLint pass only for unported custom plugins |

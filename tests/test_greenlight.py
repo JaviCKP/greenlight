@@ -2111,7 +2111,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.2.0"
+        expected_version = "2.3.0"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
@@ -2449,6 +2449,410 @@ jobs:
                         p.name == "build" or p.name.endswith(".egg-info")
                     ) and p.name not in preexisting:
                         greenlight._rmtree_safe(p)
+
+
+class V230RealWorldMaintainerLessonTests(unittest.TestCase):
+    def test_missing_concurrency_recommends_run_id_and_own_ci_practices_it(self) -> None:
+        wf_yaml = """\
+name: PR CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: pytest
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(wf_yaml, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            conc_findings = [
+                f for f in data["findings"] if f["rule"] == "missing-concurrency"
+            ]
+            self.assertEqual(len(conc_findings), 1)
+            fix = conc_findings[0]["fix"]
+            self.assertIn("github.run_id", fix)
+            self.assertIn("github.event_name == 'pull_request'", fix)
+            self.assertNotIn("github.ref", fix)
+
+        own_ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("github.run_id", own_ci_text)
+        self.assertIn("github.event_name == 'pull_request'", own_ci_text)
+
+    def test_go_test_count_1_rolling_gocache_and_cache_disabled_supply_chain(self) -> None:
+        wf_yaml = """\
+name: Go CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  go-bad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: go test -count=1 ./...
+  go-rolling-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-go-rolling-cache-${{ hashFiles('**/go.sum') }}-${{ github.run_id }}
+          restore-keys: go-build-${{ runner.os }}-go-rolling-cache-
+      - run: go test ./...
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "go.yml").write_text(wf_yaml, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            by_job_rule = {(f["job"], f["rule"]): f for f in data["findings"]}
+
+            self.assertIn(("go-bad", "go-test-count-1"), by_job_rule)
+            count1_fix = by_job_rule[("go-bad", "go-test-count-1")]["fix"]
+            self.assertIn("GOCACHE", count1_fix)
+            self.assertIn("run_id", count1_fix)
+            self.assertIn("restore-keys", count1_fix)
+            self.assertIn("GOMODCACHE", count1_fix)
+
+            self.assertIn(("go-bad", "go-cache-disabled"), by_job_rule)
+            disabled_fix = by_job_rule[("go-bad", "go-cache-disabled")]["fix"]
+            self.assertIn("cache-poisoning", disabled_fix)
+            self.assertIn("refs/heads/main", disabled_fix)
+
+            # Custom rolling GOCACHE with actions/cache must NOT false-positive go-cache-disabled
+            self.assertNotIn(("go-rolling-cache", "go-cache-disabled"), by_job_rule)
+            self.assertNotIn(("go-rolling-cache", "go-test-count-1"), by_job_rule)
+
+    def test_uv_cache_prunes_wheels_rule_and_negative_cases(self) -> None:
+        wf_yaml = """\
+name: ML Python CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  uv-v6-ml-bad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv pip install torch tensorflow
+  uv-v6-sha-bad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@0123456789abcdef0123456789abcdef01234567 # v6.4.3
+        with:
+          enable-cache: true
+      - run: uv sync --extra ray
+  uv-v6-prune-false-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+      - run: uv pip install torch tensorflow
+  uv-v7-ml-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv pip install torch tensorflow
+  uv-v6-light-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv run pytest
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ml.yml").write_text(wf_yaml, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            uv_prune_jobs = {
+                f["job"]: f
+                for f in data["findings"]
+                if f["rule"] == "uv-cache-prunes-wheels"
+            }
+            self.assertEqual(set(uv_prune_jobs.keys()), {"uv-v6-ml-bad", "uv-v6-sha-bad"})
+            self.assertIn("prune-cache: false", uv_prune_jobs["uv-v6-ml-bad"]["fix"])
+            self.assertIn("setup-uv@v7+", uv_prune_jobs["uv-v6-ml-bad"]["fix"])
+
+    def test_rust_setup_toolchain_default_cache_and_duplicate_rust_cache(self) -> None:
+        wf_yaml = """\
+name: Rust CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  rust-toolchain-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: cargo test
+  rust-duplicate-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+  rust-explicit-swatinem-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+  rust-cache-disabled-no-fallback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - run: cargo test
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "rust.yml").write_text(wf_yaml, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            pairs = {(f["job"], f["rule"]) for f in data["findings"]}
+
+            self.assertNotIn(("rust-toolchain-only", "missing-rust-cache"), pairs)
+            self.assertNotIn(("rust-toolchain-only", "duplicate-rust-cache"), pairs)
+
+            self.assertIn(("rust-duplicate-cache", "duplicate-rust-cache"), pairs)
+            self.assertNotIn(("rust-duplicate-cache", "missing-rust-cache"), pairs)
+
+            self.assertNotIn(("rust-explicit-swatinem-only", "missing-rust-cache"), pairs)
+            self.assertNotIn(("rust-explicit-swatinem-only", "duplicate-rust-cache"), pairs)
+
+            self.assertIn(("rust-cache-disabled-no-fallback", "missing-rust-cache"), pairs)
+            self.assertNotIn(("rust-cache-disabled-no-fallback", "duplicate-rust-cache"), pairs)
+
+    def test_merge_group_paths_filter_guard_recognizes_not_pull_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+
+            # Single-quoted `github.event_name != 'pull_request'` -> safe on merge_group
+            (wf_dir / "safe_single.yml").write_text(
+                """\
+name: Safe Single
+on:
+  pull_request:
+  merge_group:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+        id: filter
+  test:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+""",
+                encoding="utf-8",
+            )
+
+            # Double-quoted `github.event_name != "pull_request"` -> also safe
+            (wf_dir / "safe_double.yml").write_text(
+                """\
+name: Safe Double
+on:
+  pull_request:
+  merge_group:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+  test:
+    needs: [changes]
+    if: github.event_name != "pull_request" || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo ok
+""",
+                encoding="utf-8",
+            )
+
+            # Missing merge_group / pull_request guard -> MUST still flag
+            (wf_dir / "unsafe.yml").write_text(
+                """\
+name: Unsafe
+on:
+  pull_request:
+  merge_group:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+  test:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo ok
+""",
+                encoding="utf-8",
+            )
+
+            data = audit_ci.audit_repo(root)
+            guard_files = {
+                f["file"]
+                for f in data["findings"]
+                if f["rule"] == "merge-group-paths-filter-guard"
+            }
+            self.assertEqual(guard_files, {".github/workflows/unsafe.yml"})
+
+    def test_vitest_browser_mode_detection_and_greenlight_qualification(self) -> None:
+        # 1. Browser Mode detected via @vitest/browser-playwright in package.json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "devDependencies": {
+                            "vitest": "^3.0.0",
+                            "@vitest/browser-playwright": "^3.0.0",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "Slider.test.ts").write_text(
+                "it('renders', () => { expect(1).toBe(1); });\n", encoding="utf-8"
+            )
+
+            tdata = audit_tests.audit_tests(root)
+            self.assertTrue(tdata["vitest_browser_mode"])
+            self.assertTrue(tdata["vitest_partition"]["vitest_browser_mode"])
+            self.assertEqual(tdata["vitest_partition"]["est_isolate_speedup"], "1.1x-1.3x")
+
+            gl_data = greenlight.run_audit(root)
+            self.assertTrue(gl_data["scorecard"]["vitest_browser_mode"])
+            report = greenlight.format_report(gl_data)
+            self.assertIn("Vitest Browser Mode detected", report)
+            self.assertIn("optimizeDeps", report)
+            self.assertIn("1.1-1.3x", report)
+
+        # 2. Browser Mode detected via vitest.config.ts `browser: { enabled: true }`
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "vitest.config.ts").write_text(
+                "export default { test: { browser: { provider: 'playwright', enabled: true } } };\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "Canvas.spec.ts").write_text(
+                "it('draws', () => { expect(1).toBe(1); });\n", encoding="utf-8"
+            )
+            tdata = audit_tests.audit_tests(root)
+            self.assertTrue(tdata["vitest_browser_mode"])
+            self.assertIn("Vitest Browser Mode detected", audit_tests.format_report(tdata))
+
+        # 3. Normal jsdom/happy-dom repo stays vitest_browser_mode=False
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps({"devDependencies": {"vitest": "^3.0.0", "happy-dom": "^15.0.0"}}),
+                encoding="utf-8",
+            )
+            (root / "vitest.config.ts").write_text(
+                "// browser: { enabled: true }\nexport default { test: { environment: 'happy-dom' } };\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "Button.test.tsx").write_text(
+                "it('clicks', () => { expect(1).toBe(1); });\n", encoding="utf-8"
+            )
+            tdata = audit_tests.audit_tests(root)
+            self.assertFalse(tdata["vitest_browser_mode"])
+            self.assertEqual(tdata["vitest_partition"]["est_isolate_speedup"], "2x-7x")
+            gl_report = greenlight.format_report(greenlight.run_audit(root))
+            self.assertIn("isolate:false candidates", gl_report)
+            self.assertNotIn("Vitest Browser Mode detected", gl_report)
 
 
 if __name__ == "__main__":

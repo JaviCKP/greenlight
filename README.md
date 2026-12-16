@@ -101,6 +101,19 @@ You can also run live telemetry against any public repo right now:
 python scripts/ci_history.py --repo pydantic/pydantic --workflow ci.yml --limit 10
 ```
 
+## Merged in the Wild
+
+Real CI optimizations surfaced by Greenlight and merged upstream into active open-source repositories:
+
+| Repository | Merged PR | What landed |
+| :-- | :-- | :-- |
+| [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
+| [`GitoxideLabs/gitoxide`](https://github.com/GitoxideLabs/gitoxide) | [#3356](https://github.com/GitoxideLabs/gitoxide/pull/3356) | SHA-pinned `Swatinem/rust-cache` on `gix-reqwest` `unstable` and `wasm` matrix jobs |
+| [`lance-format/lance`](https://github.com/lance-format/lance) | [#12783](https://github.com/lance-format/lance/pull/12783) | `rust-cache` on `linux-memtest` release builds + cached `uv pip install` for ML wheels |
+| [`t8y2/motty`](https://github.com/t8y2/motty) | [#3273](https://github.com/t8y2/motty/pull/3273) | Dropped redundant `-count=1` + rolling `GOCACHE` reuse across Linux and Windows |
+| [`Downvid/downvid`](https://github.com/Downvid/downvid) | [#119](https://github.com/Downvid/downvid/pull/119) | Enabled `setup-go` (`app/go.sum`) and `pnpm` caching across Linux, macOS, and Windows |
+| [`mxsm/rocketmq-rust`](https://github.com/mxsm/rocketmq-rust) | [#14753](https://github.com/mxsm/rocketmq-rust/pull/14753) | `Swatinem/rust-cache` on contract jobs + `tmpfs` for Postgres 17 integration tests |
+
 ## Production Case Studies
 
 Two private production codebases, anonymized. The same tests pass before and
