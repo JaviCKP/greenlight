@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+import os
 import re
+import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -615,7 +623,10 @@ jobs:
             rc = audit_ci.main([str(REPO_ROOT), "--strict", "--json"])
         data = json.loads(buf.getvalue())
         self.assertEqual(rc, 0, f"Own CI findings: {data['findings']}")
-        self.assertEqual(data["workflows_scanned"], [".github/workflows/ci.yml"])
+        self.assertEqual(
+            data["workflows_scanned"],
+            [".github/workflows/ci.yml", ".github/workflows/release.yml"],
+        )
         self.assertEqual(data["finding_count"], 0)
 
     def test_v130_ci_matrix_vitest_and_pgvector_rules(self) -> None:
@@ -2096,6 +2107,348 @@ unit-py:
                 expected_viols.issubset(viol_rules),
                 f"Missing violations: {expected_viols - viol_rules}",
             )
+
+
+class V220PackagingRemoteAndActionTests(unittest.TestCase):
+    def test_five_way_version_and_packaging_consistency(self) -> None:
+        expected_version = "2.2.0"
+
+        root_manifest = json.loads(
+            (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
+        )
+        claude_manifest = json.loads(
+            (REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        marketplace = json.loads(
+            (REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+
+        spec = importlib.util.spec_from_file_location(
+            "_greenlight_scripts_init_check", SCRIPTS_DIR / "__init__.py"
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        pkg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pkg_mod)
+
+        self.assertEqual(root_manifest["version"], expected_version)
+        self.assertEqual(claude_manifest["version"], expected_version)
+        self.assertEqual(marketplace["metadata"]["version"], expected_version)
+        self.assertEqual(marketplace["plugins"][0]["version"], expected_version)
+        self.assertEqual(pkg_mod.__version__, expected_version)
+
+        name_match = re.search(r'(?m)^name\s*=\s*"([^"]+)"', pyproject_text)
+        ver_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_text)
+        self.assertIsNotNone(name_match)
+        self.assertIsNotNone(ver_match)
+        self.assertEqual(name_match.group(1), "greenlight-ci")
+        self.assertEqual(ver_match.group(1), expected_version)
+
+        expected_scripts = {
+            "greenlight-ci": "greenlight_ci.greenlight:main",
+            "greenlight": "greenlight_ci.greenlight:main",
+            "greenlight-history": "greenlight_ci.ci_history:main",
+            "greenlight-verify": "greenlight_ci.verify_integrity:main",
+            "greenlight-audit-ci": "greenlight_ci.audit_ci:main",
+            "greenlight-audit-tests": "greenlight_ci.audit_tests:main",
+        }
+        for cli_name, entry_target in expected_scripts.items():
+            pattern = rf'(?m)^{re.escape(cli_name)}\s*=\s*"{re.escape(entry_target)}"\s*$'
+            self.assertRegex(
+                pyproject_text,
+                pattern,
+                f"Missing or mismatched [project.scripts] entry for {cli_name}",
+            )
+
+        self.assertRegex(
+            pyproject_text,
+            r'(?m)^greenlight_ci\s*=\s*"scripts"\s*$',
+        )
+
+    def test_detect_stack_metadata_immunity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                "[project]\n"
+                'name = "demo-tool"\n'
+                'description = """\nAudits playwright, pytest, vitest, and postgres\nkeywords = [\n"""\n'
+                'keywords = ["ci[fast]", "playwright", "pytest", "vitest", "postgres"]\n'
+                'dependencies = ["ruff"]\n',
+                encoding="utf-8",
+            )
+            (root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "demo-web",
+                        "description": "Docs for playwright, pytest, vitest, and postgres",
+                        "keywords": ["ci[fast]", "playwright", "pytest", "vitest", "postgres"],
+                        "dependencies": {},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            (root / "Cargo.toml").write_text(
+                "[package]\n"
+                'name = "demo-rs"\n'
+                'description = "Inspects postgres and playwright configs"\n'
+                'keywords = ["postgres", "playwright", "nextest"]\n',
+                encoding="utf-8",
+            )
+
+            data = detect_stack.detect_repo(root)
+            self.assertIn("python", data["stacks"])
+            self.assertIn("typescript-js", data["stacks"])
+            self.assertIn("rust", data["stacks"])
+            self.assertIn("ruff", data["runners"])
+            self.assertNotIn("playwright", data["stacks"])
+            self.assertNotIn("pytest", data["runners"])
+            self.assertNotIn("vitest", data["runners"])
+            self.assertNotIn("nextest", data["runners"])
+            self.assertNotIn("postgres", data["db_and_containers"])
+
+        own = detect_stack.detect_repo(REPO_ROOT)
+        self.assertIn("python", own["stacks"])
+        self.assertNotIn("playwright", own["stacks"])
+        self.assertNotIn("pytest", own["runners"])
+        self.assertIn("uv", own["runners"])
+
+    def test_action_yml_and_demo_assets(self) -> None:
+        action_path = REPO_ROOT / "action.yml"
+        self.assertTrue(action_path.is_file(), "Missing action.yml")
+        action_text = action_path.read_text(encoding="utf-8")
+
+        self.assertRegex(action_text, r'(?m)^\s*using:\s*["\']?composite["\']?\s*$')
+        self.assertIn("branding:", action_text)
+        for input_name in ("mode:", "path:", "base:", "strict:"):
+            self.assertIn(input_name, action_text)
+        self.assertIn("GITHUB_STEP_SUMMARY", action_text)
+        self.assertIn("scripts/greenlight.py", action_text)
+        self.assertIn("scripts/verify_integrity.py", action_text)
+
+        demo_svg_path = REPO_ROOT / "assets" / "demo.svg"
+        self.assertTrue(demo_svg_path.is_file(), "Missing assets/demo.svg")
+        tree = ET.parse(demo_svg_path)
+        self.assertTrue(tree.getroot().tag.endswith("svg"))
+        demo_svg_text = demo_svg_path.read_text(encoding="utf-8")
+        self.assertIn("@keyframes", demo_svg_text)
+        self.assertIn("prefers-reduced-motion", demo_svg_text)
+
+        demo_tape_path = REPO_ROOT / "assets" / "demo.tape"
+        self.assertTrue(demo_tape_path.is_file(), "Missing assets/demo.tape")
+        self.assertGreater(len(demo_tape_path.read_text(encoding="utf-8").strip()), 0)
+
+    def test_remote_parse_github_repo_spec(self) -> None:
+        valid_cases = [
+            ("withastro/astro", "withastro/astro"),
+            ("https://github.com/facebook/react.git", "facebook/react"),
+            ("https://github.com/astral-sh/uv/", "astral-sh/uv"),
+        ]
+        for raw, expected in valid_cases:
+            with self.subTest(valid=raw):
+                self.assertEqual(greenlight.parse_github_repo_spec(raw), expected)
+
+        invalid_cases = [
+            "/nonexistent_greenlight_cli_xyz",
+            "./local/dir",
+            r"C:\foo\bar",
+            "owner/..",
+            "owner/-badrepo",
+            "-badowner/repo",
+            "bad--owner/repo",
+            "https://github.com/a/b/tree/main",
+            "https://gitlab.com/a/b",
+        ]
+        for raw in invalid_cases:
+            with self.subTest(invalid=raw):
+                self.assertIsNone(greenlight.parse_github_repo_spec(raw))
+
+        with self.assertRaisesRegex(RuntimeError, "invalid git ref"):
+            verify_integrity.scan_git_ref(REPO_ROOT, "--help")
+
+    def test_remote_rmtree_safe_removes_readonly_files(self) -> None:
+        with tempfile.TemporaryDirectory() as parent:
+            target = Path(parent) / "clone_tmp"
+            nested = target / ".git" / "objects"
+            nested.mkdir(parents=True)
+            ro_file = nested / "pack-test.idx"
+            ro_file.write_text("readonly", encoding="utf-8")
+            os.chmod(ro_file, stat.S_IREAD)
+
+            greenlight._rmtree_safe(target)
+            self.assertFalse(target.exists())
+
+    def test_remote_clone_remote_repo_sparse_fallback_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as parent:
+            dest = Path(parent) / "repo"
+
+            # (a) Happy path sparse clone + GIT_TERMINAL_PROMPT=0
+            ok_clone = subprocess.CompletedProcess(["git", "clone"], 0, stdout="", stderr="")
+            ok_sparse = subprocess.CompletedProcess(["git", "sparse-checkout"], 0, stdout="", stderr="")
+            with mock.patch.object(
+                greenlight.subprocess, "run", side_effect=[ok_clone, ok_sparse]
+            ) as mock_run:
+                greenlight.clone_remote_repo("withastro/astro", dest)
+                self.assertEqual(mock_run.call_count, 2)
+                first_args, first_kwargs = mock_run.call_args_list[0]
+                second_args, second_kwargs = mock_run.call_args_list[1]
+                self.assertIn("--filter=blob:none", first_args[0])
+                self.assertIn("--sparse", first_args[0])
+                self.assertIn("sparse-checkout", second_args[0])
+                self.assertIn("--no-cone", second_args[0])
+                self.assertEqual(first_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+                self.assertEqual(second_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+            # (b) Fallback to shallow `git clone --depth 1` when sparse flags fail
+            old_git_fail = subprocess.CompletedProcess(
+                ["git", "clone"], 129, stdout="", stderr="error: unknown option `sparse'"
+            )
+            ok_fallback = subprocess.CompletedProcess(["git", "clone"], 0, stdout="", stderr="")
+            with mock.patch.object(
+                greenlight.subprocess, "run", side_effect=[old_git_fail, ok_fallback]
+            ) as mock_run:
+                greenlight.clone_remote_repo("withastro/astro", dest)
+                self.assertEqual(mock_run.call_count, 2)
+                fb_args, fb_kwargs = mock_run.call_args_list[1]
+                self.assertEqual(
+                    fb_args[0],
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--",
+                        "https://github.com/withastro/astro.git",
+                        str(dest),
+                    ],
+                )
+                self.assertEqual(fb_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+            # (c) RuntimeError when `git` is missing or clone fails
+            with mock.patch.object(
+                greenlight.subprocess, "run", side_effect=FileNotFoundError("git")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "git executable not found"):
+                    greenlight.clone_remote_repo("withastro/astro", dest)
+
+            hard_fail = subprocess.CompletedProcess(
+                ["git", "clone"], 128, stdout="", stderr="fatal: repository not found"
+            )
+            with mock.patch.object(greenlight.subprocess, "run", return_value=hard_fail):
+                with self.assertRaisesRegex(RuntimeError, "failed to clone"):
+                    greenlight.clone_remote_repo("withastro/astro", dest)
+
+    def test_remote_main_scans_slug_without_leaking_tempdir(self) -> None:
+        clean_wf = """\
+name: CI
+on: [push, pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "ok"
+"""
+        captured_dests: list[Path] = []
+
+        def fake_clone(repo_slug: str, dest: Path, *, timeout: int = 45) -> None:
+            self.assertEqual(repo_slug, "withastro/astro")
+            captured_dests.append(dest)
+            wf_dir = dest / ".github" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "ci.yml").write_text(clean_wf, encoding="utf-8")
+
+        buf = io.StringIO()
+        with mock.patch.object(greenlight, "clone_remote_repo", side_effect=fake_clone):
+            with redirect_stdout(buf):
+                rc = greenlight.main(["withastro/astro", "--json"])
+
+        raw_stdout = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_dests), 1)
+        tmp_dest = captured_dests[0]
+        self.assertFalse(tmp_dest.exists())
+        self.assertNotIn(str(tmp_dest), raw_stdout)
+        self.assertNotIn(tmp_dest.name, raw_stdout)
+
+        data = json.loads(raw_stdout)
+        expected_url = "https://github.com/withastro/astro"
+        self.assertEqual(data["root"], expected_url)
+        self.assertEqual(data["stack"]["root"], expected_url)
+        self.assertEqual(data["ci"]["root"], expected_url)
+        self.assertEqual(data["tests"]["root"], expected_url)
+
+    def test_wheel_build_contains_package_and_entry_points(self) -> None:
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('build-backend = "setuptools.build_meta"', pyproject_text)
+        self.assertIn('packages = ["greenlight_ci"]', pyproject_text)
+
+        uv_bin = shutil.which("uv")
+        if uv_bin is not None:
+            preexisting = {
+                p.name
+                for p in REPO_ROOT.iterdir()
+                if p.name == "build" or p.name.endswith(".egg-info")
+            }
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    proc = subprocess.run(
+                        [uv_bin, "build", "--wheel", "--out-dir", tmp],
+                        cwd=str(REPO_ROOT),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        proc = subprocess.run(
+                            [
+                                uv_bin,
+                                "build",
+                                "--wheel",
+                                "--no-build-isolation",
+                                "--out-dir",
+                                tmp,
+                            ],
+                            cwd=str(REPO_ROOT),
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"uv build --wheel failed:\n{proc.stdout}\n{proc.stderr}",
+                    )
+                    wheels = sorted(Path(tmp).glob("greenlight_ci-*.whl"))
+                    self.assertEqual(len(wheels), 1)
+
+                    with zipfile.ZipFile(wheels[0], "r") as zf:
+                        names = set(zf.namelist())
+                        self.assertIn("greenlight_ci/greenlight.py", names)
+                        self.assertIn("greenlight_ci/audit_ci.py", names)
+                        self.assertIn("greenlight_ci/verify_integrity.py", names)
+                        ep_files = [n for n in names if n.endswith("entry_points.txt")]
+                        self.assertEqual(len(ep_files), 1)
+                        ep_text = zf.read(ep_files[0]).decode("utf-8")
+                        self.assertIn("greenlight-ci =", ep_text)
+            finally:
+                for p in list(REPO_ROOT.iterdir()):
+                    if (
+                        p.name == "build" or p.name.endswith(".egg-info")
+                    ) and p.name not in preexisting:
+                        greenlight._rmtree_safe(p)
 
 
 if __name__ == "__main__":

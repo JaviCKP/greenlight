@@ -316,6 +316,38 @@ def detect_repo(root: Path) -> dict[str, Any]:
     }
 
 
+_TOML_DESCRIPTION_RE = re.compile(
+    r'''(?ms)^[ \t]*description[ \t]*=[ \t]*(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|'[^'\n]*')'''
+)
+_TOML_KEYWORDS_RE = re.compile(
+    r"""(?ms)^[ \t]*keywords[ \t]*=[ \t]*\[(?:[ \t\r\n,]|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#[^\n]*)*\]"""
+)
+_JSON_KEYWORDS_RE = re.compile(
+    r"""(?s)"keywords"\s*:\s*\[(?:[\s,]|"(?:\\.|[^"\\])*")*\]"""
+)
+_JSON_DESCRIPTION_RE = re.compile(r'"description"\s*:\s*"(?:\\.|[^"\\])*"')
+
+
+def _strip_manifest_metadata(rel_path: str, text: str) -> str:
+    lower_path = rel_path.lower()
+    if lower_path.endswith(".toml"):
+        # Strip description first (including multi-line """...""") before keywords array
+        text = _TOML_DESCRIPTION_RE.sub("", text)
+        text = _TOML_KEYWORDS_RE.sub("", text)
+    elif lower_path.endswith("package.json"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                parsed.pop("description", None)
+                parsed.pop("keywords", None)
+                return json.dumps(parsed)
+        except ValueError:
+            pass
+        text = _JSON_DESCRIPTION_RE.sub("", text)
+        text = _JSON_KEYWORDS_RE.sub("", text)
+    return text
+
+
 def _inspect_text(
     rel_path: str,
     text: str,
@@ -327,6 +359,8 @@ def _inspect_text(
 ) -> None:
     if not text:
         return
+    if not is_compose:
+        text = _strip_manifest_metadata(rel_path, text)
     low = text.lower()
 
     if re.search(r"\b(?:postgres(?:ql)?|psycopg2?|asyncpg|pgx|pg-pool)\b", low):

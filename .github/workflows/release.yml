@@ -1,0 +1,38 @@
+name: Release to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build and publish to PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/greenlight-ci
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Rewrite relative README asset URLs for PyPI rendering
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 -c '
+          import os, pathlib
+          tag = os.environ["RELEASE_TAG"]
+          p = pathlib.Path("README.md")
+          base = f"https://raw.githubusercontent.com/JaviCKP/greenlight/{tag}/assets/"
+          p.write_text(p.read_text(encoding="utf-8").replace("src=\"assets/", f"src=\"{base}"), encoding="utf-8")
+          '
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Publish package to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

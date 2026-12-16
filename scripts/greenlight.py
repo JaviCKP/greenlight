@@ -8,9 +8,9 @@ returns, estimated minutes saved per PR, Vitest isolate partition stats, and exa
 next commands.
 
 Usage:
-    python scripts/greenlight.py [path] [--json] [--strict] [--top N]
-    python scripts/greenlight.py [path] --with-history [--repo owner/name] [--limit 20]
-    python scripts/greenlight.py [path] --history-json snapshot.json
+    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--json] [--strict] [--top N]
+    python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
+    python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
 """
 
 from __future__ import annotations
@@ -18,8 +18,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
+import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -74,6 +81,246 @@ _SEVERITY_DEFAULTS: dict[str, tuple[float, float, float]] = {
     "low": (2.0, 5.0, 0.2),
     "info": (1.0, 4.0, 0.0),
 }
+
+_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\Z")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\Z")
+
+_SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
+    "/.github/**",
+    "/.gitlab-ci.yml",
+    "/.gitlab-ci.yaml",
+    "**/*Dockerfile*",
+    "**/Dockerfile*",
+    "**/docker-compose*.yml",
+    "**/docker-compose*.yaml",
+    "**/compose*.yml",
+    "**/compose*.yaml",
+    "/.dockerignore",
+    "**/package.json",
+    "/pnpm-lock.yaml",
+    "/pnpm-workspace.yaml",
+    "/bun.lock*",
+    "/yarn.lock",
+    "/turbo.json",
+    "/nx.json",
+    "**/pyproject.toml",
+    "/uv.lock",
+    "/requirements*.txt",
+    "/pytest.ini",
+    "/setup.cfg",
+    "/tox.ini",
+    "**/Cargo.toml",
+    "**/go.mod",
+    "/pom.xml",
+    "/build.gradle*",
+    "**/vitest.config.*",
+    "**/playwright.config.*",
+    "**/jest.config.*",
+    "**/.config/nextest.toml",
+    "**/nextest.toml",
+    "**/conftest.py",
+    "**/*test*.py",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/*_test.go",
+    "**/*Test.java",
+    "**/*Test.kt",
+    "**/*_test.rs",
+    "**/tests/**",
+)
+
+_OLD_GIT_ERROR_MARKERS: tuple[str, ...] = (
+    "unknown option",
+    "unrecognized",
+    "invalid option",
+    "usage: git clone",
+    "filtering not recognized",
+    "does not support filtering",
+    "filter-spec",
+    "not a git command",
+    "--filter",
+    "--sparse",
+    "--no-cone",
+)
+
+
+def parse_github_repo_spec(raw: str) -> str | None:
+    """Parse a GitHub HTTPS URL or compact `owner/repo` slug into `owner/repo`."""
+    text = raw.strip()
+    if not text or "\\" in text:
+        return None
+
+    if text.lower().startswith(("https://", "http://")):
+        parsed = urllib.parse.urlparse(text)
+        if (
+            parsed.scheme.lower() != "https"
+            or parsed.netloc.lower() != "github.com"
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        path = parsed.path
+        if not path.startswith("/"):
+            return None
+        parts = path[1:].rstrip("/").split("/")
+    else:
+        if text[0] in {".", "/", "\\", "~"} or ":" in text:
+            return None
+        parts = text.split("/")
+
+    if len(parts) != 2:
+        return None
+    owner, repo = parts
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo or repo in {".", ".."}:
+        return None
+    if not _GITHUB_OWNER_RE.match(owner) or not _GITHUB_REPO_RE.match(repo):
+        return None
+    return f"{owner}/{repo}"
+
+
+def _rmtree_safe(path: Path) -> None:
+    """Remove a directory tree, clearing read-only attributes (e.g. Windows .git packfiles)."""
+    if not path.exists() and not path.is_symlink():
+        return
+
+    def _clear_readonly_and_retry(func: Any, failed_path: str, _exc: Any) -> None:
+        try:
+            mode = stat.S_IWRITE if os.name == "nt" else stat.S_IRWXU
+            os.chmod(failed_path, mode)
+        except OSError:
+            pass
+        func(failed_path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+
+
+def _single_line_git_error(proc: subprocess.CompletedProcess[str]) -> str:
+    raw = (proc.stderr or proc.stdout or "").strip()
+    if not raw:
+        return f"git exited with status {proc.returncode}"
+    lines = [" ".join(line.split()) for line in raw.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.lower().startswith(("fatal:", "error:")):
+            return line
+    return " | ".join(lines[:2])
+
+
+def _is_unsupported_sparse_or_filter_error(output: str) -> bool:
+    lower = output.lower()
+    return any(marker in lower for marker in _OLD_GIT_ERROR_MARKERS)
+
+
+def _run_git(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int,
+    repo_slug: str,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "git executable not found on PATH; cannot clone remote repository."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"git clone timed out after {timeout}s for {repo_slug}."
+        ) from exc
+
+
+def clone_remote_repo(repo_slug: str, dest: Path, *, timeout: int = 45) -> None:
+    """Shallow-clone a public GitHub repository into `dest` using sparse checkout when supported."""
+    url = f"https://github.com/{repo_slug}.git"
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    deadline = time.monotonic() + max(1, timeout)
+
+    def _remaining() -> int:
+        rem = math.ceil(deadline - time.monotonic())
+        if rem <= 0:
+            raise RuntimeError(f"git clone timed out after {timeout}s for {repo_slug}.")
+        return rem
+
+    clone_proc = _run_git(
+        [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "--sparse",
+            "--",
+            url,
+            str(dest),
+        ],
+        env=env,
+        timeout=_remaining(),
+        repo_slug=repo_slug,
+    )
+
+    need_fallback = False
+    if clone_proc.returncode == 0:
+        sparse_proc = _run_git(
+            [
+                "git",
+                "-C",
+                str(dest),
+                "sparse-checkout",
+                "set",
+                "--no-cone",
+                *_SPARSE_CHECKOUT_PATTERNS,
+            ],
+            env=env,
+            timeout=_remaining(),
+            repo_slug=repo_slug,
+        )
+        if sparse_proc.returncode == 0:
+            return
+        combined = f"{sparse_proc.stderr or ''}\n{sparse_proc.stdout or ''}"
+        if _is_unsupported_sparse_or_filter_error(combined):
+            need_fallback = True
+        else:
+            raise RuntimeError(
+                f"failed to sparse-checkout {repo_slug}: {_single_line_git_error(sparse_proc)}"
+            )
+    else:
+        combined = f"{clone_proc.stderr or ''}\n{clone_proc.stdout or ''}"
+        if _is_unsupported_sparse_or_filter_error(combined):
+            need_fallback = True
+        else:
+            raise RuntimeError(
+                f"failed to clone {repo_slug}: {_single_line_git_error(clone_proc)}"
+            )
+
+    if need_fallback:
+        _rmtree_safe(dest)
+        fallback_proc = _run_git(
+            ["git", "clone", "--depth", "1", "--", url, str(dest)],
+            env=env,
+            timeout=_remaining(),
+            repo_slug=repo_slug,
+        )
+        if fallback_proc.returncode != 0:
+            raise RuntimeError(
+                f"failed to clone {repo_slug}: {_single_line_git_error(fallback_proc)}"
+            )
 
 
 def _diminishing_rule_penalty(base: float, cap: float, count: int) -> float:
@@ -184,6 +431,7 @@ def run_audit(
     repo: str | None = None,
     workflow: str | None = None,
     limit: int = 20,
+    display_target: str | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     root = target.resolve()
@@ -216,9 +464,17 @@ def run_audit(
 
     scorecard = compute_scorecard(ci_data, test_data, history_data=history_data)
 
+    root_label = display_target if display_target is not None else str(root)
+    if display_target is not None:
+        for section in (stack_data, ci_data, test_data):
+            if isinstance(section, dict) and "root" in section:
+                section["root"] = display_target
+        if isinstance(history_data, dict) and "root" in history_data:
+            history_data["root"] = display_target
+
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     result: dict[str, Any] = {
-        "root": str(root),
+        "root": root_label,
         "elapsed_ms": elapsed_ms,
         "scorecard": scorecard,
         "stack": stack_data,
@@ -359,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
         "path",
         nargs="?",
         default=".",
-        help="Target repository directory (default: current directory).",
+        help="Target repository directory, GitHub owner/repo slug, or https://github.com/owner/repo URL (default: current directory).",
     )
     parser.add_argument(
         "--json",
@@ -392,23 +648,62 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     target = Path(args.path)
-    if not target.is_dir():
-        print(f"error: target directory not found: {target}", file=sys.stderr)
-        return 2
-
     hist_path = Path(args.history_json) if args.history_json else None
-    if hist_path is not None and not hist_path.is_file():
-        print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
-        return 2
 
-    data = run_audit(
-        target,
-        with_history=args.with_history,
-        history_json=hist_path,
-        repo=args.repo,
-        workflow=args.workflow,
-        limit=args.limit,
-    )
+    try:
+        is_local_dir = target.is_dir()
+    except OSError:
+        is_local_dir = False
+
+    if is_local_dir:
+        if hist_path is not None and not hist_path.is_file():
+            print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
+            return 2
+
+        data = run_audit(
+            target,
+            with_history=args.with_history,
+            history_json=hist_path,
+            repo=args.repo,
+            workflow=args.workflow,
+            limit=args.limit,
+        )
+    else:
+        repo_slug = parse_github_repo_spec(args.path)
+        if repo_slug is None:
+            print(f"error: target directory not found: {target}", file=sys.stderr)
+            return 2
+
+        if hist_path is not None and not hist_path.is_file():
+            print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
+            return 2
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="greenlight-"))
+        try:
+            try:
+                clone_remote_repo(repo_slug, tmp_dir)
+            except RuntimeError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+
+            data = run_audit(
+                tmp_dir,
+                with_history=args.with_history,
+                history_json=hist_path,
+                repo=args.repo or repo_slug,
+                workflow=args.workflow,
+                limit=args.limit,
+                display_target=f"https://github.com/{repo_slug}",
+            )
+        finally:
+            for _attempt in range(3):
+                try:
+                    _rmtree_safe(tmp_dir)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
     if args.json:
         print(json.dumps(data, indent=2))
     else:

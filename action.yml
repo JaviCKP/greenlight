@@ -1,0 +1,149 @@
+name: "Greenlight CI Speed & Test Integrity Gate"
+description: "Run Greenlight's zero-dependency CI bottleneck & test-suite speed audit and/or Rule #2 test integrity gate."
+author: "JaviCKP"
+
+branding:
+  icon: "zap"
+  color: "green"
+
+inputs:
+  mode:
+    description: "Check mode to run: 'audit', 'verify', or 'both'."
+    required: false
+    default: "both"
+  path:
+    description: "Target repository directory to scan."
+    required: false
+    default: "."
+  base:
+    description: "Git ref to compare against in 'verify' mode (defaults to pull_request.base.sha or HEAD)."
+    required: false
+    default: ""
+  strict:
+    description: "Fail the step when audit reports CI findings or high-severity test findings ('true' or 'false')."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Greenlight
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE_SHA: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+
+        PYTHON_BIN=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+        if [ -z "${PYTHON_BIN}" ] || ! "${PYTHON_BIN}" --version >/dev/null 2>&1; then
+          PYTHON_BIN=$(command -v python 2>/dev/null || true)
+        fi
+        if [ -z "${PYTHON_BIN}" ] || ! "${PYTHON_BIN}" --version >/dev/null 2>&1; then
+          echo "error: Python 3.10+ executable not found on PATH" >&2
+          exit 2
+        fi
+        EXIT_CODE=0
+
+        case "${INPUT_MODE}" in
+          audit|verify|both) ;;
+          *)
+            echo "error: invalid mode '${INPUT_MODE}' (expected 'audit', 'verify', or 'both')" >&2
+            exit 2
+            ;;
+        esac
+
+        STRICT_ENABLED=0
+        case "${INPUT_STRICT}" in
+          true|TRUE|True)
+            STRICT_ENABLED=1
+            ;;
+          false|FALSE|False|"")
+            STRICT_ENABLED=0
+            ;;
+          *)
+            echo "error: invalid strict '${INPUT_STRICT}' (expected 'true' or 'false')" >&2
+            exit 2
+            ;;
+        esac
+
+        append_summary() {
+          local heading="$1"
+          local logfile="$2"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              printf '### %s\n\n' "${heading}"
+              printf '```text\n'
+              cat "${logfile}"
+              if [ -s "${logfile}" ] && [ -n "$(tail -c 1 "${logfile}")" ]; then
+                printf '\n'
+              fi
+              printf '```\n\n'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+        }
+
+        TMP_DIR=$(mktemp -d)
+        trap 'rm -rf "${TMP_DIR}"' EXIT
+
+        if [ "${INPUT_MODE}" = "audit" ] || [ "${INPUT_MODE}" = "both" ]; then
+          AUDIT_ARGS=("${ACTION_PATH}/scripts/greenlight.py")
+          if [ "${STRICT_ENABLED}" -eq 1 ]; then
+            AUDIT_ARGS+=("--strict")
+          fi
+          AUDIT_ARGS+=("--" "${INPUT_PATH}")
+
+          AUDIT_LOG="${TMP_DIR}/audit.log"
+          AUDIT_RC=0
+          if "${PYTHON_BIN}" -B "${AUDIT_ARGS[@]}" 2>&1 | tee "${AUDIT_LOG}"; then
+            AUDIT_RC=0
+          else
+            AUDIT_RC=$?
+          fi
+          append_summary "Greenlight CI & Test-Suite Audit" "${AUDIT_LOG}"
+          if [ "${AUDIT_RC}" -ne 0 ] && [ "${EXIT_CODE}" -eq 0 ]; then
+            EXIT_CODE="${AUDIT_RC}"
+          fi
+        fi
+
+        if [ "${INPUT_MODE}" = "verify" ] || [ "${INPUT_MODE}" = "both" ]; then
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ -n "${INPUT_BASE}" ]; then
+            BASE_REF="${INPUT_BASE}"
+          elif [ -n "${PR_BASE_SHA}" ]; then
+            BASE_REF="${PR_BASE_SHA}"
+          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "${ZERO_SHA}" ]; then
+            BASE_REF="${PUSH_BEFORE_SHA}"
+          elif git -C "${INPUT_PATH}" rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          else
+            BASE_REF="HEAD"
+            echo "::warning::Greenlight verify: no prior base commit available (initial or single-commit shallow push); comparing working tree against HEAD."
+          fi
+
+          if [[ "${BASE_REF}" != -* ]] && ! git -C "${INPUT_PATH}" cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            git -C "${INPUT_PATH}" fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 || true
+          fi
+
+          VERIFY_LOG="${TMP_DIR}/verify.log"
+          VERIFY_RC=0
+          if "${PYTHON_BIN}" -B "${ACTION_PATH}/scripts/verify_integrity.py" verify --base="${BASE_REF}" -- "${INPUT_PATH}" 2>&1 | tee "${VERIFY_LOG}"; then
+            VERIFY_RC=0
+          else
+            VERIFY_RC=$?
+            if ! git -C "${INPUT_PATH}" cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+              echo "hint: base ref '${BASE_REF}' is missing from this shallow clone; set 'fetch-depth: 0' on actions/checkout." | tee -a "${VERIFY_LOG}" >&2
+            fi
+          fi
+          append_summary "Greenlight Rule #2 Integrity Gate (base: ${BASE_REF})" "${VERIFY_LOG}"
+          if [ "${VERIFY_RC}" -ne 0 ] && [ "${EXIT_CODE}" -eq 0 ]; then
+            EXIT_CODE="${VERIFY_RC}"
+          fi
+        fi
+
+        exit "${EXIT_CODE}"

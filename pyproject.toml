@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "greenlight-ci"
+version = "2.2.0"
+description = "Zero-dependency CI bottleneck auditor, live GitHub Actions critical-path telemetry, static test-suite speed auditor, and Rule #2 test integrity gate."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "JaviCKP" },
+]
+keywords = [
+    "ci",
+    "cd",
+    "github-actions",
+    "gitlab-ci",
+    "docker",
+    "testing",
+    "pytest",
+    "vitest",
+    "playwright",
+    "performance",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/JaviCKP/greenlight"
+Repository = "https://github.com/JaviCKP/greenlight"
+Issues = "https://github.com/JaviCKP/greenlight/issues"
+
+[project.scripts]
+greenlight-ci = "greenlight_ci.greenlight:main"
+greenlight = "greenlight_ci.greenlight:main"
+greenlight-history = "greenlight_ci.ci_history:main"
+greenlight-verify = "greenlight_ci.verify_integrity:main"
+greenlight-audit-ci = "greenlight_ci.audit_ci:main"
+greenlight-audit-tests = "greenlight_ci.audit_tests:main"
+
+[tool.setuptools]
+packages = ["greenlight_ci"]
+
+[tool.setuptools.package-dir]
+greenlight_ci = "scripts"

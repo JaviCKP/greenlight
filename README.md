@@ -4,13 +4,16 @@
 
 <p align="center">
   <a href="https://github.com/JaviCKP/greenlight/actions/workflows/ci.yml"><img src="https://github.com/JaviCKP/greenlight/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/greenlight-ci/"><img src="https://img.shields.io/pypi/v/greenlight-ci?style=flat-square&color=10b981&label=pypi%20%7C%20uvx" alt="PyPI greenlight-ci"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B%20%C2%B7%200%20deps-0f172a?style=flat-square" alt="Python 3.10+ · 0 deps">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0f172a?style=flat-square" alt="MIT license"></a>
 </p>
 
-greenlight is a zero-dependency agent plugin & CLI suite that makes test suites and
-CI pipelines fast without deleting, skipping, masking, or loosening a single
-assertion. It works with Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot
-and Antigravity.
+greenlight (`greenlight-ci`) is a zero-dependency CI critical-path profiler,
+test-suite speed auditor, and anti-cheat test guardrail — available as an
+instant CLI (`uvx greenlight-ci`), a GitHub Action (`JaviCKP/greenlight@v2`),
+and an agent plugin for Claude Code, Cursor, Codex, OpenCode, Windsurf,
+Copilot and Antigravity.
 
 It exists because "make the tests faster" usually goes like this. The agent finds
 one slow fixture, shaves 15%, and calls it done. You ask again; it finds an N+1
@@ -24,6 +27,54 @@ layers — harness, database, hot code, scheduling/affected-tests, CI & Dockerfi
 before editing a file, and runs structural + runner-collection integrity checks
 (`verify_integrity.py`) to catch deleted tests, weakened assertions, skips,
 exclusions, or inflated retries when it finishes.
+
+<p align="center">
+  <img src="assets/demo.svg" alt="greenlight terminal demo: instant CI scorecard and Rule #2 anti-cheat guardrail" width="100%">
+</p>
+
+## Quickstart (30 seconds, zero clone)
+
+1. **Audit your repo — or any public GitHub repo — right now (zero install):**
+
+```sh
+uvx greenlight-ci .
+uvx greenlight-ci withastro/astro
+uvx --from greenlight-ci greenlight-history --repo pydantic/pydantic --workflow ci.yml --limit 10
+```
+
+2. **Install agent skills & real-time anti-cheat hook:**
+
+With the [skills CLI](https://skills.sh) (Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot):
+
+```sh
+npx skills add JaviCKP/greenlight
+npx skills add JaviCKP/greenlight --list                     # see what's inside
+npx skills add JaviCKP/greenlight --skill test-speed-audit   # just one skill
+npx skills add JaviCKP/greenlight -g                         # every repo on this machine
+```
+
+As a Claude Code plugin, which also gives you the slash commands and real-time anti-cheat hook:
+
+```text
+/plugin marketplace add JaviCKP/greenlight
+/plugin install greenlight@greenlight
+```
+
+By hand, for Antigravity or any agent that reads `.agents/skills/`. Commit the
+folder and your whole team gets it:
+
+```sh
+git clone https://github.com/JaviCKP/greenlight.git /tmp/greenlight
+mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
+```
+
+3. **Enforce in GitHub Actions (CI Scorecard + Rule #2 Test Integrity Gate on PRs):**
+
+```yaml
+- uses: JaviCKP/greenlight@v2
+  with:
+    mode: both # posts scorecard to Job Summary + blocks deleted/weakened assertions
+```
 
 ## Reproducible Public Holdout Benchmark
 
@@ -74,32 +125,6 @@ after. Nothing skipped, nothing marked `xfail`, nothing loosened.
 | Legal SQL / RLS suite | 87s | **7s** | Flush only tables that have rows; one persistent pool per role with `RESET ALL` |
 
 In both cases the biggest win was not the first thing the agent found.
-
-## Install
-
-With the [skills CLI](https://skills.sh) (Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot):
-
-```sh
-npx skills add JaviCKP/greenlight
-npx skills add JaviCKP/greenlight --list                     # see what's inside
-npx skills add JaviCKP/greenlight --skill test-speed-audit   # just one skill
-npx skills add JaviCKP/greenlight -g                         # every repo on this machine
-```
-
-As a Claude Code plugin, which also gives you the slash commands and real-time anti-cheat hook:
-
-```text
-/plugin marketplace add JaviCKP/greenlight
-/plugin install greenlight@greenlight
-```
-
-By hand, for Antigravity or any agent that reads `.agents/skills/`. Commit the
-folder and your whole team gets it:
-
-```sh
-git clone https://github.com/JaviCKP/greenlight.git /tmp/greenlight
-mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
-```
 
 ## Try it
 
@@ -205,6 +230,8 @@ Each `SKILL.md` is a short router (~110 lines). It loads only the playbooks that
 ```text
 .claude-plugin/        plugin and marketplace manifests for Claude Code
 plugin.json            Antigravity manifest
+pyproject.toml         zero-dependency greenlight-ci PyPI package & CLI entrypoints
+action.yml             composite GitHub Action (CI scorecard + Rule #2 PR gate)
 commands/              /greenlight:audit, /greenlight:ci, /greenlight:brittle
 hooks/                 auto-discovered PostToolUse anti-cheat guardrail hook
 scripts/               greenlight.py, ci_history.py, verify_integrity.py,

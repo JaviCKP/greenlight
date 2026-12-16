@@ -467,16 +467,19 @@ def scan_directory(
 def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
+    ref = git_ref.strip()
+    if not ref or ref.startswith("-"):
+        raise RuntimeError(f"invalid git ref `{git_ref}`")
 
     ls_proc = subprocess.run(
-        ["git", "-C", str(root), "ls-tree", "-r", "--name-only", git_ref],
+        ["git", "-C", str(root), "ls-tree", "-r", "--name-only", ref, "--"],
         capture_output=True,
         text=True,
         timeout=30,
     )
     if ls_proc.returncode != 0:
         raise RuntimeError(
-            f"git ls-tree failed for ref `{git_ref}`: {ls_proc.stderr.strip()}"
+            f"git ls-tree failed for ref `{ref}`: {ls_proc.stderr.strip()}"
         )
 
     test_files: dict[str, dict[str, Any]] = {}
