@@ -78,7 +78,7 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
 
 ## Merged in the Wild
 
-**11 PRs merged upstream across 8 active open-source repositories (>103k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
+**13 PRs merged upstream across 10 active open-source repositories (>380k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
 
 > **Featured highlight: [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) (31k+ ★)**
 > Profiling and patches shared in [#6781](https://github.com/openai/openai-agents-python/issues/6781) were picked up by OpenAI engineers and landed across **4 merged PRs in one night** ([#6787](https://github.com/openai/openai-agents-python/pull/6787), [#6792](https://github.com/openai/openai-agents-python/pull/6792), [#6793](https://github.com/openai/openai-agents-python/pull/6793), [#6796](https://github.com/openai/openai-agents-python/pull/6796)):
@@ -88,6 +88,8 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
 
 | Repository | Stars | Merged PR(s) | What Landed |
 | :-- | --: | :-- | :-- |
+| [`langgenius/dify`](https://github.com/langgenius/dify) | 163.2k | [#48738](https://github.com/langgenius/dify/pull/48738) | Linear `ast-grep` prefilter for `no-spec-mock` guard (**`35.4×` faster**, `66.2s -> 1.87s` local, `96s -> 2-3s` CI) |
+| [`tauri-apps/tauri`](https://github.com/tauri-apps/tauri) | 113.7k | [#16823](https://github.com/tauri-apps/tauri/pull/16823) | Use preinstalled `$ANDROID_NDK_LATEST_HOME` in `test-android.yml` (**`-2.37 GB` cache churn/PR**, `-3m36s` to `-4m23s`) |
 | [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) | 31.3k | [#6787](https://github.com/openai/openai-agents-python/pull/6787) [#6792](https://github.com/openai/openai-agents-python/pull/6792) [#6793](https://github.com/openai/openai-agents-python/pull/6793) [#6796](https://github.com/openai/openai-agents-python/pull/6796) | Parallel Windows CI (`~8-10m -> 3m21s-4m34s`), parallel Py 3.14 coverage (`247s -> 137s`), faster Git/tracing/MCP tests *(via [#6781](https://github.com/openai/openai-agents-python/issues/6781))* |
 | [`zhouxiaoka/autoclip`](https://github.com/zhouxiaoka/autoclip) | 24.3k | [#1241](https://github.com/zhouxiaoka/autoclip/pull/1241) | Workflow concurrency, job timeouts, and dependency caching on CI |
 | [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | 20.3k | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
