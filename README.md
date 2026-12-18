@@ -78,7 +78,7 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
 
 ## Merged in the Wild
 
-**14 PRs merged upstream across 11 active open-source repositories (>409k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
+**16 PRs merged upstream across 13 active open-source repositories (>430k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
 
 > **Featured highlight: [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) (31k+ ★)**
 > Profiling and patches shared in [#6781](https://github.com/openai/openai-agents-python/issues/6781) were picked up by OpenAI engineers and landed across **4 merged PRs in one night** ([#6787](https://github.com/openai/openai-agents-python/pull/6787), [#6792](https://github.com/openai/openai-agents-python/pull/6792), [#6793](https://github.com/openai/openai-agents-python/pull/6793), [#6796](https://github.com/openai/openai-agents-python/pull/6796)):
@@ -94,8 +94,10 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
 | [`reflex-dev/reflex`](https://github.com/reflex-dev/reflex) | 29.1k | [#8342](https://github.com/reflex-dev/reflex/pull/8342) | Explicit pytest parametrize IDs for large payload doc test cases (**`-7m05s`/PR**) |
 | [`zhouxiaoka/autoclip`](https://github.com/zhouxiaoka/autoclip) | 24.3k | [#1241](https://github.com/zhouxiaoka/autoclip/pull/1241) | Workflow concurrency, job timeouts, and dependency caching on CI |
 | [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | 20.3k | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
+| [`microsoft/playwright-python`](https://github.com/microsoft/playwright-python) | 15.2k | [#3429](https://github.com/microsoft/playwright-python/pull/3429) | Scale 12-core `macos-15-large` runner from 2 to 6 pytest workers (**`52m -> 33m`**, `-19m`/run) |
 | [`GitoxideLabs/gitoxide`](https://github.com/GitoxideLabs/gitoxide) | 12.3k | [#3356](https://github.com/GitoxideLabs/gitoxide/pull/3356) | SHA-pinned `Swatinem/rust-cache` on `gix-reqwest` `unstable` and `wasm` matrix jobs |
 | [`lance-format/lance`](https://github.com/lance-format/lance) | 7.5k | [#12783](https://github.com/lance-format/lance/pull/12783) | `rust-cache` on `linux-memtest` release builds + cached `uv pip install` for ML wheels |
+| [`TabularisDB/tabularis`](https://github.com/TabularisDB/tabularis) | 5.8k | [#1927](https://github.com/TabularisDB/tabularis/pull/1927) | RAM-backed `tmpfs` for Postgres 16 integration service containers |
 | [`t8y2/motty`](https://github.com/t8y2/motty) | 4.4k | [#3273](https://github.com/t8y2/motty/pull/3273) | Dropped redundant `-count=1` + rolling `GOCACHE` reuse across Linux and Windows |
 | [`Downvid/downvid`](https://github.com/Downvid/downvid) | 2.1k | [#119](https://github.com/Downvid/downvid/pull/119) | Enabled `setup-go` (`app/go.sum`) and `pnpm` caching across Linux, macOS, and Windows |
 | [`mxsm/rocketmq-rust`](https://github.com/mxsm/rocketmq-rust) | 1.6k | [#14753](https://github.com/mxsm/rocketmq-rust/pull/14753) | `Swatinem/rust-cache` on contract jobs + `tmpfs` for Postgres 17 integration tests |
