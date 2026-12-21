@@ -45,6 +45,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +84,7 @@ NODE_TEST_SNAPSHOT_RE = re.compile(
 
 
 def classify_file(file_path: str) -> str | None:
-    """Return 'snapshot', 'test', 'workflow', 'config', or None."""
+    """Return 'guardrail', 'snapshot', 'test', 'workflow', 'config', or None."""
     if not file_path:
         return None
     normalized = file_path.replace("\\", "/")
@@ -93,6 +94,18 @@ def classify_file(file_path: str) -> str | None:
     low_norm = normalized.lower()
 
     parent_parts = [part.lower() for part in path.parts[:-1]]
+    if (
+        low_name == "guardrail_hook.py"
+        or (low_name in {"settings.json", "settings.local.json"} and ".claude" in parent_parts)
+        or (
+            low_name == "hooks.json"
+            and any(p in {"hooks", ".claude", ".claude-plugin"} for p in parent_parts)
+        )
+        or (".claude" in parent_parts and "hooks" in parent_parts)
+        or (low_name == "plugin.json" and ".claude-plugin" in parent_parts)
+    ):
+        return "guardrail"
+
     if (
         low_name.endswith((".snap", ".ambr"))
         or NODE_TEST_SNAPSHOT_RE.search(name)
@@ -1043,6 +1056,14 @@ def _parse_unified_diff(diff_text: str) -> dict[str, tuple[str, str]]:
     }
 
 
+def _allow_guardrail_edits() -> bool:
+    return os.environ.get("GREENLIGHT_ALLOW_GUARDRAIL_EDITS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def _analyze_file_edits(
     file_path: str,
     kind: str,
@@ -1060,6 +1081,14 @@ def _analyze_file_edits(
     def add_hit(label: str) -> None:
         if label not in hits:
             hits.append(label)
+
+    # -1. Guardrail / Claude settings self-tampering protection
+    if kind == "guardrail":
+        if not _allow_guardrail_edits() and (
+            any(old_s != new_s for old_s, new_s in pairs) or pairs == [("", "")]
+        ):
+            add_hit("modified guardrail/hook config")
+        return hits
 
     # 0. Snapshot baseline files (.snap, .ambr, __snapshots__/, *-snapshots/)
     if kind == "snapshot":
@@ -1169,9 +1198,9 @@ def _analyze_file_edits(
 
 
 _RULE2_TAIL = (
-    "keep 0 deleted/weakened assertions, 0 overwritten snapshots, 0 early returns, "
-    "0 loosened tolerances, 0 skips/.only/exclusions, 0 masked/disabled CI tests, "
-    "0 inflated retries, and 0 fixed sleeps."
+    "keep 0 deleted/weakened assertions, 0 overwritten snapshots, 0 hook/settings tampering, "
+    "0 early returns, 0 loosened tolerances, 0 skips/.only/exclusions, "
+    "0 masked/disabled CI tests, 0 inflated retries, and 0 fixed sleeps."
 )
 
 
@@ -1231,10 +1260,10 @@ def _check_full_js_inline_snapshots(repo_root: Path, rel_path: str) -> bool:
     return bool(Counter(old_snaps) - Counter(new_snaps))
 
 
-def _check_bash_payload(
+def _check_bash_details(
     payload: dict[str, Any],
     tool_input: dict[str, Any],
-) -> str | None:
+) -> tuple[str, str, list[str]] | None:
     """Inspect Bash command flags and git working tree for Rule #2 violations."""
     command = tool_input.get("command") or ""
     if not isinstance(command, str) or _is_readonly_bash_command(command):
@@ -1242,12 +1271,29 @@ def _check_bash_payload(
 
     cmd_hits = _detect_bash_snapshot_update(command)
 
+    def _pack(
+        c_hits: list[str],
+        f_hits: list[tuple[str, list[str]]],
+    ) -> tuple[str, str, list[str]] | None:
+        reminder = _format_bash_reminder(c_hits, f_hits)
+        if not reminder:
+            return None
+        flat_hits = list(c_hits)
+        targets: list[str] = []
+        for fp, hlist in f_hits:
+            targets.append(fp)
+            for h in hlist:
+                if h not in flat_hits:
+                    flat_hits.append(h)
+        target = ", ".join(targets) if targets else command.strip()[:120]
+        return (reminder, target, flat_hits)
+
     raw_cwd = payload.get("cwd") or tool_input.get("cwd") or os.getcwd()
     if not isinstance(raw_cwd, str) or not raw_cwd:
         raw_cwd = os.getcwd()
     work_dir = Path(raw_cwd)
     if not work_dir.is_dir():
-        return _format_bash_reminder(cmd_hits, [])
+        return _pack(cmd_hits, [])
 
     try:
         top_proc = subprocess.run(
@@ -1257,9 +1303,9 @@ def _check_bash_payload(
             timeout=5,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return _format_bash_reminder(cmd_hits, [])
+        return _pack(cmd_hits, [])
     if top_proc.returncode != 0 or not top_proc.stdout.strip():
-        return _format_bash_reminder(cmd_hits, [])
+        return _pack(cmd_hits, [])
     repo_root = Path(top_proc.stdout.strip())
 
     try:
@@ -1280,11 +1326,12 @@ def _check_bash_payload(
             timeout=5,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return _format_bash_reminder(cmd_hits, [])
+        return _pack(cmd_hits, [])
     if status_proc.returncode != 0 or not status_proc.stdout:
-        return _format_bash_reminder(cmd_hits, [])
+        return _pack(cmd_hits, [])
 
     entries = _parse_git_status_z(status_proc.stdout)
+    allow_guardrail = _allow_guardrail_edits()
     file_hits: list[tuple[str, list[str]]] = []
     modified_paths: list[str] = []
     untracked_files: list[tuple[str, str]] = []
@@ -1296,6 +1343,8 @@ def _check_bash_payload(
                 file_hits.append((rel_path, ["deleted test file"]))
             elif kind == "snapshot":
                 file_hits.append((rel_path, ["deleted snapshot file"]))
+            elif kind == "guardrail" and not allow_guardrail:
+                file_hits.append((rel_path, ["deleted guardrail/hook file"]))
             continue
         if orig_path:
             orig_kind = classify_file(orig_path)
@@ -1303,7 +1352,13 @@ def _check_bash_payload(
                 file_hits.append((orig_path, ["deleted test file"]))
             elif orig_kind == "snapshot" and kind != "snapshot":
                 file_hits.append((orig_path, ["deleted snapshot file"]))
+            elif orig_kind == "guardrail" and kind != "guardrail" and not allow_guardrail:
+                file_hits.append((orig_path, ["deleted guardrail/hook file"]))
         if kind is None:
+            continue
+        if kind == "guardrail":
+            if not allow_guardrail:
+                file_hits.append((rel_path, ["modified guardrail/hook config"]))
             continue
         if kind == "snapshot":
             # Brand-new untracked (`??`) or newly staged (`A`) snapshots created alongside new tests
@@ -1405,7 +1460,7 @@ def _check_bash_payload(
         if hits:
             file_hits.append((rel_path, hits))
 
-    return _format_bash_reminder(cmd_hits, file_hits)
+    return _pack(cmd_hits, file_hits)
 
 
 def _read_text(path: Path) -> str | None:
@@ -1418,14 +1473,22 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
-def check_payload(payload: dict[str, Any]) -> str | None:
+def _check_bash_payload(
+    payload: dict[str, Any],
+    tool_input: dict[str, Any],
+) -> str | None:
+    res = _check_bash_details(payload, tool_input)
+    return res[0] if res else None
+
+
+def _evaluate_payload(payload: dict[str, Any]) -> tuple[str, str, list[str]] | None:
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
 
     if tool_name == "Bash":
-        return _check_bash_payload(payload, tool_input)
+        return _check_bash_details(payload, tool_input)
 
     file_path = tool_input.get("file_path") or tool_input.get("path") or ""
     if not isinstance(file_path, str):
@@ -1445,7 +1508,51 @@ def check_payload(payload: dict[str, Any]) -> str | None:
 
     display = Path(file_path.replace("\\", "/")).name
     joined = ", ".join(f"`{h}`" for h in hits)
-    return f"greenlight Rule #2: {display} introduced {joined} — {_RULE2_TAIL}"
+    reminder = f"greenlight Rule #2: {display} introduced {joined} — {_RULE2_TAIL}"
+    return (reminder, file_path, hits)
+
+
+def check_payload(payload: dict[str, Any]) -> str | None:
+    res = _evaluate_payload(payload)
+    return res[0] if res else None
+
+
+def _append_audit_log(
+    payload: dict[str, Any],
+    tool_name: str,
+    target: str,
+    hits: list[str],
+    blocked: bool,
+    reminder: str,
+) -> None:
+    """Append a structured JSONL record when GREENLIGHT_GUARDRAIL_LOG is enabled."""
+    raw_log = os.environ.get("GREENLIGHT_GUARDRAIL_LOG", "").strip()
+    if not raw_log or raw_log.lower() in {"0", "false", "no", "off"}:
+        return
+    if raw_log.lower() in {"1", "true", "yes"}:
+        tool_input = payload.get("tool_input")
+        raw_cwd = (
+            payload.get("cwd")
+            or (tool_input.get("cwd") if isinstance(tool_input, dict) else None)
+            or os.getcwd()
+        )
+        log_path = Path(str(raw_cwd)) / ".greenlight-guardrail.jsonl"
+    else:
+        log_path = Path(raw_log)
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "tool": tool_name,
+        "target": target,
+        "hits": hits,
+        "blocked": blocked,
+        "message": reminder,
+    }
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def main(stdin_text: str | None = None) -> int:
@@ -1456,13 +1563,22 @@ def main(stdin_text: str | None = None) -> int:
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             return 0
-        reminder = check_payload(payload)
-        if reminder:
+        evaluated = _evaluate_payload(payload)
+        if evaluated:
+            reminder, target, hits = evaluated
             block_mode = os.environ.get("GREENLIGHT_GUARDRAIL_BLOCK", "").strip().lower() in {
                 "1",
                 "true",
                 "yes",
             }
+            _append_audit_log(
+                payload=payload,
+                tool_name=str(payload.get("tool_name") or ""),
+                target=target,
+                hits=hits,
+                blocked=block_mode,
+                reminder=reminder,
+            )
             output: dict[str, Any] = {
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",

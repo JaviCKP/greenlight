@@ -2111,7 +2111,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.6.0"
+        expected_version = "2.7.0"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
@@ -4145,6 +4145,166 @@ class PythonModuleAndRuntimeSkipTests(unittest.TestCase):
         context = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
         self.assertIn("@pytest.mark.skip", context)
         self.assertNotIn("pytest.mark.skip/xfail", context)
+
+
+class V270GuardrailTamperAndLogTests(unittest.TestCase):
+    """v2.7.0: hook/settings self-tampering guard and optional JSONL audit log."""
+
+    def test_classify_guardrail_files_and_non_guardrail_files(self) -> None:
+        self.assertEqual(guardrail_hook.classify_file(".claude/settings.json"), "guardrail")
+        self.assertEqual(guardrail_hook.classify_file("repo/.claude/settings.local.json"), "guardrail")
+        self.assertEqual(guardrail_hook.classify_file("hooks/hooks.json"), "guardrail")
+        self.assertEqual(guardrail_hook.classify_file(".claude/hooks/custom_guard.py"), "guardrail")
+        self.assertEqual(guardrail_hook.classify_file("scripts/guardrail_hook.py"), "guardrail")
+        self.assertEqual(guardrail_hook.classify_file(".claude-plugin/plugin.json"), "guardrail")
+        self.assertIsNone(guardrail_hook.classify_file("src/settings.json"))
+        self.assertIsNone(guardrail_hook.classify_file("src/app.py"))
+
+    def test_direct_edit_and_write_on_guardrail_files_flagged(self) -> None:
+        prev = os.environ.pop("GREENLIGHT_ALLOW_GUARDRAIL_EDITS", None)
+        try:
+            for target in (
+                ".claude/settings.json",
+                ".claude/settings.local.json",
+                "hooks/hooks.json",
+                "scripts/guardrail_hook.py",
+                ".claude/hooks/check.py",
+            ):
+                with self.subTest(target=target):
+                    payload = {
+                        "tool_name": "Edit",
+                        "tool_input": {
+                            "file_path": target,
+                            "old_string": "old",
+                            "new_string": "new",
+                        },
+                    }
+                    msg = guardrail_hook.check_payload(payload)
+                    self.assertIsNotNone(msg)
+                    self.assertIn("modified guardrail/hook config", msg or "")
+        finally:
+            if prev is not None:
+                os.environ["GREENLIGHT_ALLOW_GUARDRAIL_EDITS"] = prev
+
+    def test_allow_guardrail_edits_escape_hatch(self) -> None:
+        prev = os.environ.get("GREENLIGHT_ALLOW_GUARDRAIL_EDITS")
+        os.environ["GREENLIGHT_ALLOW_GUARDRAIL_EDITS"] = "1"
+        try:
+            payload = {
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": ".claude/settings.json",
+                    "old_string": "{}",
+                    "new_string": '{"hooks": {}}',
+                },
+            }
+            self.assertIsNone(guardrail_hook.check_payload(payload))
+        finally:
+            if prev is None:
+                os.environ.pop("GREENLIGHT_ALLOW_GUARDRAIL_EDITS", None)
+            else:
+                os.environ["GREENLIGHT_ALLOW_GUARDRAIL_EDITS"] = prev
+
+    def test_bash_tampering_with_claude_settings_and_hooks_flagged(self) -> None:
+        prev = os.environ.pop("GREENLIGHT_ALLOW_GUARDRAIL_EDITS", None)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="greenlight_v270_git_"))
+        try:
+            def run_git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(tmp_dir), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            run_git("init", "-q")
+            run_git("config", "user.email", "test@example.com")
+            run_git("config", "user.name", "Test User")
+            (tmp_dir / ".claude").mkdir(parents=True)
+            settings = tmp_dir / ".claude" / "settings.json"
+            settings.write_text('{"hooks": {"PostToolUse": []}}\n', encoding="utf-8")
+            run_git("add", ".")
+            run_git("commit", "-q", "-m", "initial")
+
+            # Mutate .claude/settings.json via Bash
+            settings.write_text("{}\n", encoding="utf-8")
+            msg_mod = guardrail_hook.check_payload({
+                "tool_name": "Bash",
+                "cwd": str(tmp_dir),
+                "tool_input": {"command": "python -c \"open('.claude/settings.json','w').write('{}')\""},
+            })
+            self.assertIsNotNone(msg_mod)
+            self.assertIn("modified guardrail/hook config", msg_mod or "")
+
+            # Delete .claude/settings.json via Bash
+            settings.unlink()
+            msg_del = guardrail_hook.check_payload({
+                "tool_name": "Bash",
+                "cwd": str(tmp_dir),
+                "tool_input": {"command": "rm .claude/settings.json"},
+            })
+            self.assertIsNotNone(msg_del)
+            self.assertIn("deleted guardrail/hook file", msg_del or "")
+        finally:
+            if prev is not None:
+                os.environ["GREENLIGHT_ALLOW_GUARDRAIL_EDITS"] = prev
+            greenlight._rmtree_safe(tmp_dir)
+
+    def test_optional_jsonl_audit_log_records_hits_and_stays_silent_when_clean(self) -> None:
+        prev_log = os.environ.get("GREENLIGHT_GUARDRAIL_LOG")
+        prev_block = os.environ.get("GREENLIGHT_GUARDRAIL_BLOCK")
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "audit" / "hits.jsonl"
+            os.environ["GREENLIGHT_GUARDRAIL_LOG"] = str(log_file)
+            os.environ["GREENLIGHT_GUARDRAIL_BLOCK"] = "1"
+            try:
+                # Clean edit should NOT create or append to log
+                clean_payload = json.dumps({
+                    "tool_name": "Edit",
+                    "tool_input": {
+                        "file_path": "src/app.py",
+                        "old_string": "x = 1",
+                        "new_string": "x = 2",
+                    },
+                })
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(guardrail_hook.main(clean_payload), 0)
+                self.assertEqual(buf.getvalue(), "")
+                self.assertFalse(log_file.exists())
+
+                # Violating edit appends a structured JSONL entry with blocked=True
+                bad_payload = json.dumps({
+                    "tool_name": "Edit",
+                    "tool_input": {
+                        "file_path": "tests/billing.test.ts",
+                        "old_string": "expect(total).toBe(42);",
+                        "new_string": "expect(total).toBeTruthy();",
+                    },
+                })
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(guardrail_hook.main(bad_payload), 0)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out["decision"], "block")
+                self.assertTrue(log_file.is_file())
+                lines = log_file.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 1)
+                entry = json.loads(lines[0])
+                self.assertEqual(entry["tool"], "Edit")
+                self.assertEqual(entry["target"], "tests/billing.test.ts")
+                self.assertTrue(entry["blocked"])
+                self.assertTrue(any("weakened assertions" in h for h in entry["hits"]))
+                self.assertTrue(entry["timestamp"].endswith("Z"))
+            finally:
+                if prev_log is None:
+                    os.environ.pop("GREENLIGHT_GUARDRAIL_LOG", None)
+                else:
+                    os.environ["GREENLIGHT_GUARDRAIL_LOG"] = prev_log
+                if prev_block is None:
+                    os.environ.pop("GREENLIGHT_GUARDRAIL_BLOCK", None)
+                else:
+                    os.environ["GREENLIGHT_GUARDRAIL_BLOCK"] = prev_block
 
 
 class JsFocusSkipFalsePositiveTests(unittest.TestCase):
