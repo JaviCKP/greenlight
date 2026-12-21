@@ -83,14 +83,23 @@ VITEST_BROWSER_ENABLED_RE = re.compile(
     r"\bbrowser\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\benabled\s*:\s*true\b",
     re.S,
 )
-JS_SKIP_RE = re.compile(
-    r"\b(?:(?:test|it|describe)\.(?:skip|todo)|t\.(?:skip|todo))\s*\("
-    r"|\{[^{}\n]*\b(?:skip|todo)\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])"
-)
-JS_ONLY_RE = re.compile(
-    r"\b(?:(?:test|it|describe)\.only|fit|fdescribe)\s*\("
-    r"|\{[^{}\n]*\bonly\s*:\s*true\b"
-)
+JS_SKIP_RE = re.compile(r"\b(?:(?:test|it|describe)\.(?:skip|todo)|t\.(?:skip|todo))\s*\(")
+JS_ONLY_RE = re.compile(r"\b(?:test|it|describe)\.only\s*\(")
+# Shared with verify_integrity.py and guardrail_hook.py: the focus/skip markers that are
+# not a `.only(` / `.skip(` call. An options object only counts in a test/it/describe/suite
+# call on the same line (`test('x', { only: true }, fn)`), never as plain data; `fit(` /
+# `fdescribe(` only count as Jasmine/Jest focus (see js_focus_names).
+JS_TEST_CALL_RE = re.compile(r"\b(?:test|it|describe|suite)\s*\(")
+JS_OPTIONS_ONLY_RE = re.compile(r"\{[^{}\n]*\bonly\s*:\s*true\b")
+JS_OPTIONS_SKIP_RE = re.compile(r"\{[^{}\n]*\b(?:skip|todo)\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])")
+JS_FOCUS_FN_RE = re.compile(r"(?<![.$\w])(fit|fdescribe)\s*\(")
+JS_NODE_TEST_IMPORT_RE = re.compile(r"""\bfrom\s*['"]node:test['"]|\brequire\s*\(\s*['"]node:test['"]\s*\)""")
+# A word every JS focus/skip marker contains (here and in verify_integrity.py): lines
+# without one are not blanked.
+JS_MARKER_HINT_RE = re.compile(r"\b(?:only|skip|todo|fixme|fail|fit|fdescribe|xit|xtest|xdescribe)\b")
+# The characters str.splitlines() breaks on: kept when string contents are blanked, so
+# line numbers stay the same.
+_LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 JS_BRITTLE_COUNT_RE = re.compile(
     r"\bexpect\s*\(\s*([^)\n]+?)\.length\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(\d+)\s*\)"
     r"|\bexpect\s*\(\s*([^)\n]+?)\s*\)\s*\.\s*toHaveLength\s*\(\s*(\d+)\s*\)"
@@ -160,27 +169,38 @@ def _safe_read(path: Path) -> str:
         return ""
 
 
-def _strip_c_style_comments(text: str) -> str:
-    """Replace // and /* */ comments with spaces while preserving newlines and string literals."""
+def _strip_c_style_comments(text: str, *, blank_strings: bool = False) -> str:
+    """Replace // and /* */ comments with spaces while preserving newlines and string literals.
+
+    With ``blank_strings``, the contents of string literals become spaces too (the quotes and
+    every line break stay), so a pattern can no longer match inside a string or a test name.
+    """
     out: list[str] = []
     n = len(text)
     i = 0
     in_str: str | None = None
+
+    def keep(c: str) -> str:
+        return " " if blank_strings and c not in _LINE_BREAKS else c
 
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
 
         if in_str is not None:
-            out.append(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
+                out.append(keep(ch))
+                out.append(keep(text[i + 1]))
                 i += 2
                 continue
             if ch == in_str:
+                out.append(ch)
                 in_str = None
             elif ch == "\n" and in_str != "`":
+                out.append(ch)
                 in_str = None
+            else:
+                out.append(keep(ch))
             i += 1
             continue
 
@@ -214,6 +234,42 @@ def _strip_c_style_comments(text: str) -> str:
         i += 1
 
     return "".join(out)
+
+
+def js_focus_names(text: str, *, precleaned: bool = False) -> frozenset[str]:
+    """Which of `fit` / `fdescribe` are Jasmine/Jest focus in this file.
+
+    None in a file that imports `node:test` (which has neither), and not one the file
+    defines itself (`const fit = ...`, `function fit(...)`). ``precleaned``: ``text``
+    already went through _strip_c_style_comments.
+    """
+    code = text if precleaned else _strip_c_style_comments(text)
+    if JS_NODE_TEST_IMPORT_RE.search(code):
+        return frozenset()
+    return frozenset(
+        name for name in ("fit", "fdescribe")
+        if not re.search(rf"\b(?:const|let|var|function)\s+{name}\b", code)
+    )
+
+
+def js_marker_code(line: str) -> str:
+    """One line with its string contents blanked, to look for focus/skip markers in.
+
+    Line by line, so a quote the scanner misreads (a backtick in a regex literal) blanks
+    the rest of that line only, never the rest of the file.
+    """
+    return _strip_c_style_comments(line, blank_strings=True) if JS_MARKER_HINT_RE.search(line) else line
+
+
+def js_focus_calls(code_line: str, names: frozenset[str]) -> int:
+    """`fit(` / `fdescribe(` calls on a line (strings blanked) that are focus in its file."""
+    return sum(1 for m in JS_FOCUS_FN_RE.finditer(code_line) if m.group(1) in names)
+
+
+def js_option_markers(code_line: str, pattern: re.Pattern[str]) -> int:
+    """Options objects matching ``pattern`` after a test/it/describe/suite call on this line."""
+    call = JS_TEST_CALL_RE.search(code_line)
+    return len(pattern.findall(code_line, call.end())) if call else 0
 
 
 def _attr_chain(node: ast.AST) -> list[str]:
@@ -625,10 +681,12 @@ def _audit_js_ts_file(
     cleaned = _strip_c_style_comments(text)
     uses_mocks = bool(JS_VITEST_MOCK_RE.search(cleaned))
     findings: list[Finding] = []
+    focus_names = js_focus_names(cleaned, precleaned=True)
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
             continue
+        code = js_marker_code(line)
         if JS_FIXED_SLEEP_RE.search(line):
             findings.append(
                 Finding(
@@ -669,7 +727,7 @@ def _audit_js_ts_file(
                         fix="Assert structural invariants (schema, uniqueness, required core items) unless KEEP_STRICT.",
                     )
                 )
-        if JS_SKIP_RE.search(line):
+        if JS_SKIP_RE.search(code) or js_option_markers(code, JS_OPTIONS_SKIP_RE):
             findings.append(
                 Finding(
                     rule="skipped-test",
@@ -680,7 +738,7 @@ def _audit_js_ts_file(
                     fix="Audit whether this skip/todo hides a slow or flaky test instead of fixing the root cause.",
                 )
             )
-        if JS_ONLY_RE.search(line):
+        if JS_ONLY_RE.search(code) or js_option_markers(code, JS_OPTIONS_ONLY_RE) or js_focus_calls(code, focus_names):
             findings.append(
                 Finding(
                     rule="focused-test",

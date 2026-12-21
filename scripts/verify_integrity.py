@@ -62,13 +62,11 @@ def _hash_snapshot_bytes(raw_bytes: bytes) -> str:
             pass
     return hashlib.sha256(raw_bytes).hexdigest()
 
-_JS_ONLY_RE = re.compile(
-    r"\b(?:(?:it|test|describe|context|specify)\.only|fit|fdescribe)\s*\("
-    r"|\{[^{}\n]*\bonly\s*:\s*true\b"
-)
+# The `.only(` / `.skip(` call forms; options objects and `fit(` / `fdescribe(` go through
+# the helpers shared with audit_tests.py (js_option_markers, js_focus_calls).
+_JS_ONLY_RE = re.compile(r"\b(?:it|test|describe|context|specify)\.only\s*\(")
 _JS_SKIP_RE = re.compile(
     r"\b(?:(?:test|it|describe)\.(?:skip|todo)|t\.(?:skip|todo)|test\.(?:fixme|fail)|xit|xtest|xdescribe)\s*\("
-    r"|\{[^{}\n]*\b(?:skip|todo)\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])"
 )
 _GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 _JAVA_SKIP_RE = re.compile(r"@(?:Disabled|Ignore)\b")
@@ -254,6 +252,8 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
     skips = 0
     only = 0
 
+    focus_names = audit_tests.js_focus_names(cleaned, precleaned=True) if lang == "js" else frozenset()
+
     for line in cleaned.splitlines():
         if not line.strip():
             continue
@@ -263,8 +263,13 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
         if _BARE_RETURN_RE.match(line):
             early_returns += 1
         if lang == "js":
-            skips += len(_JS_SKIP_RE.findall(line))
-            only += len(_JS_ONLY_RE.findall(line))
+            code = audit_tests.js_marker_code(line)
+            skips += len(_JS_SKIP_RE.findall(code)) + audit_tests.js_option_markers(code, audit_tests.JS_OPTIONS_SKIP_RE)
+            only += (
+                len(_JS_ONLY_RE.findall(code))
+                + audit_tests.js_option_markers(code, audit_tests.JS_OPTIONS_ONLY_RE)
+                + audit_tests.js_focus_calls(code, focus_names)
+            )
         elif lang == "go":
             skips += len(_GO_SKIP_RE.findall(line))
         elif lang == "java":

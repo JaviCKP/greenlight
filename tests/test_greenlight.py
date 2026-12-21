@@ -4307,5 +4307,152 @@ class V270GuardrailTamperAndLogTests(unittest.TestCase):
                     os.environ["GREENLIGHT_GUARDRAIL_BLOCK"] = prev_block
 
 
+class JsFocusSkipFalsePositiveTests(unittest.TestCase):
+    """`fit(` and `{ only|skip|todo }` only count where they focus or skip a test.
+
+    Not inside strings or test names, not for a local helper called `fit`, not for a
+    plain data object; the shared helpers in `audit_tests` serve the three scripts.
+    """
+
+    FALSE_POSITIVES = (
+        "import { test } from 'node:test';\n"
+        "import assert from 'node:assert/strict';\n"
+        "\n"
+        "const fit = (wide) => ({ wide });\n"
+        "const decide = (options) => ({ ...options });\n"
+        "\n"
+        "test('three items that do not fit (2, 4 and 5) wait', () => {\n"
+        "  assert.deepEqual(fit(false), { wide: false });\n"
+        "  assert.equal(String('class FitAddon { fit() {} }').length > 0, true);\n"
+        "  assert.deepEqual(decide({ only: true }), { only: true });\n"
+        "  assert.deepEqual(decide({ skip: true }), { skip: true });\n"
+        "});\n"
+    )
+    TRUE_POSITIVES = (
+        "import { test, it } from 'node:test';\n"
+        "\n"
+        "test.only('focused with .only', () => {});\n"
+        "test('focused with options', { only: true }, () => {});\n"
+        "test('skipped with options', { skip: true }, () => {});\n"
+        "it.skip('skipped with .skip', () => {});\n"
+    )
+    JASMINE = (
+        "describe('cases', () => {\n"
+        "  fit('focused by name', () => {});\n"
+        "  for (const name of ['a', 'b']) fit(name, () => {});\n"
+        "});\n"
+        "fdescribe('focused suite', () => {});\n"
+        "model.fit(data);\n"
+        "const s = 'call fit( here';\n"
+    )
+    NODE_TEST_OPTIONS = (
+        "const { suite, test } = require('node:test');\n"
+        "suite('focused suite', { only: true }, () => {});\n"
+        "test('reason', { skip: 'not on this platform' }, () => {});\n"
+        "test('later', { todo: true }, () => {});\n"
+        "const opts = { skip: true };\n"
+        "fit(1);\n"
+    )
+
+    def _audit_lines(self, files: dict[str, str]) -> dict[str, set[tuple[str, int]]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            result = audit_tests.audit_tests(root)
+        found: dict[str, set[tuple[str, int]]] = {"focused-test": set(), "skipped-test": set()}
+        for f in result["findings"]:
+            if f["rule"] in found:
+                found[f["rule"]].add((Path(f["file"]).name, int(f["line"])))
+        return found
+
+    def _hook_context(self, file_path: str, new_string: str) -> str:
+        payload = json.dumps({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": file_path, "old_string": "x", "new_string": new_string},
+        })
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            guardrail_hook.main(payload)
+        out = buf.getvalue().strip()
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    def test_audit_ignores_strings_local_helpers_and_data_objects(self) -> None:
+        found = self._audit_lines({
+            "test/false-positives.test.js": self.FALSE_POSITIVES,
+            "test/true-positives.test.js": self.TRUE_POSITIVES,
+        })
+        self.assertEqual(found["focused-test"], {("true-positives.test.js", 3), ("true-positives.test.js", 4)})
+        self.assertEqual(found["skipped-test"], {("true-positives.test.js", 5), ("true-positives.test.js", 6)})
+
+    def test_audit_keeps_jasmine_focus_and_options_of_any_test_call(self) -> None:
+        found = self._audit_lines({
+            "spec/cases.spec.js": self.JASMINE,
+            "test/options.test.js": self.NODE_TEST_OPTIONS,
+        })
+        self.assertEqual(found["focused-test"], {
+            ("cases.spec.js", 2), ("cases.spec.js", 3), ("cases.spec.js", 5), ("options.test.js", 2),
+        })
+        self.assertEqual(found["skipped-test"], {("options.test.js", 3), ("options.test.js", 4)})
+
+    def test_a_backtick_in_a_regex_does_not_hide_later_markers(self) -> None:
+        text = (
+            "import { test } from 'node:test';\n"
+            "const quotes = /[`'\"]/;\n"
+            "test.only('after a regex with a backtick', () => {});\n"
+            "test('options', { only: true }, () => {});\n"
+        )
+        found = self._audit_lines({"test/regex.test.js": text})
+        self.assertEqual(found["focused-test"], {("regex.test.js", 3), ("regex.test.js", 4)})
+        self.assertEqual(verify_integrity._count_non_python_test_metrics("js", text)["only"], 2)
+
+    def test_blanking_strings_keeps_quotes_and_every_line_break(self) -> None:
+        text = "a('fit(\u2028x')\r\nb(\"{ only: true }\") c(`x\r\nfit(`)\n// fit(\n"
+        out = audit_tests._strip_c_style_comments(text, blank_strings=True)
+        self.assertEqual(len(out.splitlines()), len(text.splitlines()))
+        self.assertNotIn("fit(", out)
+        self.assertNotIn("only", out)
+        for quote in ("'", '"', "`"):
+            self.assertEqual(out.count(quote), text.count(quote))
+        # Without the flag, string literals are kept exactly as before.
+        self.assertEqual(audit_tests._strip_c_style_comments("x('fit(')\n"), "x('fit(')\n")
+
+    def test_integrity_counts_only_real_focus_and_skips(self) -> None:
+        counts = lambda text: verify_integrity._count_non_python_test_metrics("js", text)
+        self.assertEqual((counts(self.FALSE_POSITIVES)["only"], counts(self.FALSE_POSITIVES)["skips"]), (0, 0))
+        self.assertEqual((counts(self.TRUE_POSITIVES)["only"], counts(self.TRUE_POSITIVES)["skips"]), (2, 2))
+        self.assertEqual(counts(self.JASMINE)["only"], 3)
+        self.assertEqual((counts(self.NODE_TEST_OPTIONS)["only"], counts(self.NODE_TEST_OPTIONS)["skips"]), (1, 2))
+
+    def test_hook_ignores_strings_data_objects_and_python_fit(self) -> None:
+        self.assertNotIn("fit/fdescribe(", self._hook_context(
+            "test/web.test.ts", "stubModule('@xterm/addon-fit', 'export class FitAddon { fit() {} }');"))
+        self.assertNotIn("{ only: true }", self._hook_context(
+            "test/data.test.ts", "assert.deepEqual(decide({ only: true }), { only: true });"))
+        self.assertNotIn("fit/fdescribe(", self._hook_context("tests/test_model.py", "    model.fit(X, y)\n"))
+        self.assertNotIn("it.only(", self._hook_context("test/str.test.js", "const s = \"it.only('x')\";"))
+        self.assertIn("fit/fdescribe(", self._hook_context("spec/a.spec.js", "fit('focused', () => {});"))
+        self.assertIn("{ only: true }", self._hook_context(
+            "test/a.test.mjs", "test('a', { only: true }, () => {});"))
+
+    def test_hook_reads_the_file_to_tell_a_local_fit_from_jasmine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test" / "helper.test.mjs"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "import { test } from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "const fit = (wide) => ({ wide });\n"
+                "test('a', () => {\n"
+                "  assert.deepEqual(fit(false), { wide: false });\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            context = self._hook_context(str(path), "  assert.deepEqual(fit(false), { wide: false });")
+        self.assertNotIn("fit/fdescribe(", context)
+
+
 if __name__ == "__main__":
     unittest.main()

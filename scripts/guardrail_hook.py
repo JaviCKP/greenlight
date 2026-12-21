@@ -49,6 +49,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+
+
+def _audit_tests() -> Any:
+    """audit_tests.py, imported the first time a JS/TS test edit needs its shared helpers."""
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    import audit_tests
+
+    return audit_tests
+
 # ---------------------------------------------------------------------------
 # File classification
 # ---------------------------------------------------------------------------
@@ -186,6 +197,10 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("expect(true).toBe(true)", re.compile(r"\bexpect\s*\(\s*true\s*\)\s*\.\s*toBe\s*\(\s*true\s*\)")),
     ("early return in test", re.compile(r"^\s*return(?:\s+None)?\s*;?\s*$")),
 )
+# JS/TS-only markers checked through audit_tests' shared helpers: an options object only
+# in a test/it/describe/suite call on the same line, `fit(` / `fdescribe(` only where they
+# are Jasmine/Jest focus. In JS/TS test files no pattern matches inside a string.
+_JS_SCOPED_LABELS = frozenset({"{ skip: ... }", "{ todo: ... }", "{ only: true }", "fit/fdescribe("})
 
 WORKFLOW_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("|| true", re.compile(r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$)")),
@@ -1053,8 +1068,13 @@ def _analyze_file_edits(
     file_path: str,
     kind: str,
     pairs: list[tuple[str, str]],
+    full_text: str | None = None,
 ) -> list[str]:
-    """Run all Rule #2 anti-cheat rules on edit pairs for a single classified file."""
+    """Run all Rule #2 anti-cheat rules on edit pairs for a single classified file.
+
+    ``full_text`` is the whole file after the edit, when it can be read: it tells a local
+    `fit` helper or a `node:test` file from Jasmine/Jest focus.
+    """
     is_hash = file_path.lower().endswith((".py", ".yml", ".yaml", ".toml", ".ini", ".cfg"))
     hits: list[str] = []
 
@@ -1087,14 +1107,30 @@ def _analyze_file_edits(
         old_strict = new_strict = 0
         old_tests = new_tests = 0
         has_old_context = False
+        js = _audit_tests() if lang == "js" else None
+        focus_names = (
+            js.js_focus_names(full_text if full_text is not None else "\n".join(new_s for _, new_s in pairs))
+            if js is not None
+            else frozenset()
+        )
 
         for old_s, new_s in pairs:
             for raw in _added_lines(old_s, new_s):
                 code = _strip_comment(raw, is_hash)
                 if not code:
                     continue
+                js_code = js._strip_c_style_comments(code, blank_strings=True) if js is not None else code
                 for label, pattern in TEST_PATTERNS:
-                    if pattern.search(code):
+                    if label in _JS_SCOPED_LABELS:
+                        if js is None:
+                            continue
+                        if label == "fit/fdescribe(":
+                            hit = js.js_focus_calls(js_code, focus_names) > 0
+                        else:
+                            hit = js.js_option_markers(js_code, pattern) > 0
+                    else:
+                        hit = bool(pattern.search(js_code))
+                    if hit:
                         add_hit(label)
             if old_s:
                 has_old_context = True
@@ -1397,7 +1433,11 @@ def _check_bash_details(
             if kind is None:
                 continue
             old_s, new_s = parsed_diffs.get(rel_path, ("", ""))
-            hits = _analyze_file_edits(rel_path, kind, [(old_s, new_s)]) if (old_s or new_s) else []
+            hits = (
+                _analyze_file_edits(rel_path, kind, [(old_s, new_s)], _read_text(repo_root / rel_path))
+                if (old_s or new_s)
+                else []
+            )
             if (
                 kind == "test"
                 and _lang_for_test_file(rel_path) == "js"
@@ -1416,11 +1456,21 @@ def _check_bash_details(
             content = fpath.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        hits = _analyze_file_edits(rel_path, kind, [("", content)])
+        hits = _analyze_file_edits(rel_path, kind, [("", content)], content)
         if hits:
             file_hits.append((rel_path, hits))
 
     return _pack(cmd_hits, file_hits)
+
+
+def _read_text(path: Path) -> str | None:
+    """The file as it is now (PostToolUse: after the edit), or None if it cannot be read."""
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_UNTRACKED_BYTES:
+            return None
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
 
 
 def _check_bash_payload(
@@ -1452,7 +1502,7 @@ def _evaluate_payload(payload: dict[str, Any]) -> tuple[str, str, list[str]] | N
     if not pairs:
         return None
 
-    hits = _analyze_file_edits(file_path, kind, pairs)
+    hits = _analyze_file_edits(file_path, kind, pairs, _read_text(Path(file_path)))
     if not hits:
         return None
 
