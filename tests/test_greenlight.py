@@ -2111,7 +2111,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.7.0"
+        expected_version = "2.7.1"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
