@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ import guardrail_hook  # noqa: E402
 IGNORE_DIRS = audit_tests.IGNORE_DIRS
 MAX_READ_BYTES = 1024 * 1024
 MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024
+_CAT_FILE_BATCH_CHUNK_SIZE = 1024
 
 
 def _hash_snapshot_bytes(raw_bytes: bytes) -> str:
@@ -529,6 +531,62 @@ def scan_directory(
     )
 
 
+def _iter_git_blobs_batch(
+    root: Path,
+    oids: list[bytes],
+    *,
+    chunk_size: int = _CAT_FILE_BATCH_CHUNK_SIZE,
+) -> Iterator[tuple[bytes, bytes]]:
+    """Stream `(oid, raw_bytes)` pairs via bounded `git cat-file --batch` calls."""
+    if not oids:
+        return
+    step = max(1, chunk_size)
+    for start in range(0, len(oids), step):
+        chunk = oids[start : start + step]
+        stdin_bytes = b"\n".join(chunk) + b"\n"
+        proc = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            input=stdin_bytes,
+            capture_output=True,
+            timeout=max(30, min(180, len(chunk))),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "git cat-file --batch failed: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        out = proc.stdout
+        pos = 0
+        total = len(out)
+        for req_oid in chunk:
+            if pos >= total:
+                break
+            nl = out.find(b"\n", pos)
+            if nl == -1:
+                break
+            header = out[pos:nl]
+            pos = nl + 1
+            parts = header.split()
+            if len(parts) < 3 or parts[1] != b"blob":
+                if len(parts) >= 3 and parts[2].isdigit():
+                    pos += int(parts[2])
+                    if pos < total and out[pos : pos + 1] == b"\n":
+                        pos += 1
+                continue
+            try:
+                size = int(parts[2])
+            except ValueError:
+                break
+            end = pos + size
+            if end > total:
+                break
+            raw = out[pos:end]
+            pos = end
+            if pos < total and out[pos : pos + 1] == b"\n":
+                pos += 1
+            yield req_oid, raw
+
+
 def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
@@ -537,14 +595,14 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
         raise RuntimeError(f"invalid git ref `{git_ref}`")
 
     ls_proc = subprocess.run(
-        ["git", "-C", str(root), "ls-tree", "-r", "--name-only", ref, "--"],
+        ["git", "-C", str(root), "ls-tree", "-r", "-z", ref, "--"],
         capture_output=True,
-        text=True,
         timeout=30,
     )
     if ls_proc.returncode != 0:
         raise RuntimeError(
-            f"git ls-tree failed for ref `{ref}`: {ls_proc.stderr.strip()}"
+            f"git ls-tree failed for ref `{ref}`: "
+            f"{ls_proc.stderr.decode('utf-8', errors='replace').strip()}"
         )
 
     test_files: dict[str, dict[str, Any]] = {}
@@ -552,44 +610,48 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
     workflow_files: dict[str, dict[str, int]] = {}
     config_files: dict[str, dict[str, int]] = {}
 
-    for raw_rel in ls_proc.stdout.splitlines():
-        rel = raw_rel.strip()
+    oid_targets: dict[bytes, list[tuple[str, str]]] = {}
+    for entry in ls_proc.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        header_bytes, sep, path_bytes = entry.partition(b"\t")
+        if not sep:
+            continue
+        parts = header_bytes.split()
+        if len(parts) < 3 or parts[1] != b"blob":
+            continue
+        rel = path_bytes.decode("utf-8", errors="ignore")
         if not rel:
             continue
-        if any(part in IGNORE_DIRS for part in Path(rel).parts[:-1]):
+        if any(part in IGNORE_DIRS for part in rel.split("/")[:-1]):
             continue
         kind = guardrail_hook.classify_file(rel)
         if kind is None:
             continue
-        if kind == "snapshot":
-            show_snap = subprocess.run(
-                ["git", "-C", str(root), "show", f"{git_ref}:{rel}"],
-                capture_output=True,
-                timeout=15,
-            )
-            if show_snap.returncode == 0 and len(show_snap.stdout) <= MAX_SNAPSHOT_BYTES:
-                snapshot_files[rel] = _hash_snapshot_bytes(show_snap.stdout)
-            continue
-        show_proc = subprocess.run(
-            ["git", "-C", str(root), "show", f"{git_ref}:{rel}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=15,
-        )
-        if show_proc.returncode != 0:
-            continue
-        measured = measure_text(rel, show_proc.stdout)
-        if measured is None:
-            continue
-        cat, metrics = measured
-        if cat == "test":
-            test_files[rel] = metrics
-        elif cat == "workflow":
-            workflow_files[rel] = metrics
-        elif cat == "config":
-            config_files[rel] = metrics
+        oid_targets.setdefault(parts[2], []).append((rel, kind))
+
+    for oid, raw_bytes in _iter_git_blobs_batch(root, list(oid_targets.keys())):
+        text_cache: str | None = None
+        for rel, kind in oid_targets[oid]:
+            if kind == "snapshot":
+                if len(raw_bytes) <= MAX_SNAPSHOT_BYTES:
+                    snapshot_files[rel] = _hash_snapshot_bytes(raw_bytes)
+                continue
+            if text_cache is None:
+                text = raw_bytes.decode("utf-8", errors="ignore")
+                if "\r" in text:
+                    text = text.replace("\r\n", "\n").replace("\r", "\n")
+                text_cache = text
+            measured = measure_text(rel, text_cache)
+            if measured is None:
+                continue
+            cat, metrics = measured
+            if cat == "test":
+                test_files[rel] = metrics
+            elif cat == "workflow":
+                workflow_files[rel] = metrics
+            elif cat == "config":
+                config_files[rel] = metrics
 
     return _finalize_inventory(
         f"git:{git_ref}",
