@@ -4454,5 +4454,149 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
         self.assertNotIn("fit/fdescribe(", context)
 
 
+class ScanGitRefBatchTests(unittest.TestCase):
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def _init_repo(self, root: Path) -> None:
+        self._git(root, "init")
+        self._git(root, "config", "user.email", "ci@example.com")
+        self._git(root, "config", "user.name", "CI")
+        self._git(root, "config", "core.autocrlf", "false")
+
+    def test_scan_git_ref_uses_batched_cat_file_and_matches_scan_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+
+            tests_dir = root / "tests"
+            snaps_dir = tests_dir / "__snapshots__"
+            wf_dir = root / ".github" / "workflows"
+            ignored_dir = root / "node_modules"
+            snaps_dir.mkdir(parents=True)
+            wf_dir.mkdir(parents=True)
+            ignored_dir.mkdir(parents=True)
+
+            dup_body = "def test_same():\n    assert 2 + 2 == 4\n"
+            (tests_dir / "test_dup_a.py").write_text(dup_body, encoding="utf-8")
+            (tests_dir / "test_dup_b.py").write_text(dup_body, encoding="utf-8")
+            (tests_dir / "test_crlf.py").write_bytes(
+                b"def test_win():\r\n    assert 'a' == 'a'\r\n"
+            )
+            (tests_dir / "test_caf\u00e9 space.py").write_bytes(
+                b"# non-utf8 comment: \xff\xfe\ndef test_unicode_path():\n    assert 1 == 1\n"
+            )
+            (snaps_dir / "widget.snap").write_bytes(b"line1\r\nline2\r\n")
+            (snaps_dir / "binary.snap").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            (root / "pytest.ini").write_text("[pytest]\naddopts = -q\n", encoding="utf-8")
+            (ignored_dir / "test_ignored.py").write_text(
+                "def test_should_skip():\n    assert 1 == 1\n", encoding="utf-8"
+            )
+
+            self._git(root, "add", "-A")
+            self._git(root, "commit", "-m", "initial fixtures")
+
+            calls: list[list[str]] = []
+            real_run = verify_integrity.subprocess.run
+
+            def spy_run(*args, **kwargs):
+                calls.append(list(args[0]))
+                return real_run(*args, **kwargs)
+
+            with mock.patch.object(verify_integrity.subprocess, "run", side_effect=spy_run):
+                git_inv = verify_integrity.scan_git_ref(root, "HEAD")
+
+            dir_inv = verify_integrity.scan_directory(root)
+
+            # Exactly 2 git subprocesses: ls-tree -r -z + single cat-file --batch
+            self.assertEqual(len(calls), 2)
+            self.assertIn("ls-tree", calls[0])
+            self.assertIn("-z", calls[0])
+            self.assertIn("cat-file", calls[1])
+            self.assertIn("--batch", calls[1])
+
+            self.assertEqual(git_inv["source"], "git:HEAD")
+            self.assertEqual(git_inv["totals"], dir_inv["totals"])
+            self.assertEqual(git_inv["test_files"], dir_inv["test_files"])
+            self.assertEqual(git_inv["snapshot_files"], dir_inv["snapshot_files"])
+            self.assertEqual(git_inv["workflow_files"], dir_inv["workflow_files"])
+            self.assertEqual(git_inv["config_files"], dir_inv["config_files"])
+            self.assertIn("tests/test_caf\u00e9 space.py", git_inv["test_files"])
+            self.assertNotIn("node_modules/test_ignored.py", git_inv["test_files"])
+
+    def test_iter_git_blobs_batch_handles_missing_empty_and_chunking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+
+            (root / "a.txt").write_bytes(b"")
+            (root / "b.txt").write_bytes(b"hello\nworld\n")
+            (root / "c.txt").write_bytes(b"\x00bin\xffdata")
+            self._git(root, "add", "-A")
+            self._git(root, "commit", "-m", "blobs")
+
+            oid_a = self._git(root, "rev-parse", "HEAD:a.txt").stdout.strip().encode("ascii")
+            oid_b = self._git(root, "rev-parse", "HEAD:b.txt").stdout.strip().encode("ascii")
+            oid_c = self._git(root, "rev-parse", "HEAD:c.txt").stdout.strip().encode("ascii")
+            missing_oid = b"0" * len(oid_a)
+
+            # Empty input makes zero subprocess calls
+            with mock.patch.object(verify_integrity.subprocess, "run") as mock_run:
+                self.assertEqual(list(verify_integrity._iter_git_blobs_batch(root, [])), [])
+                self.assertEqual(mock_run.call_count, 0)
+
+            # Missing object mid-batch does not desynchronize subsequent blobs, and chunking works
+            got = dict(
+                verify_integrity._iter_git_blobs_batch(
+                    root, [oid_a, missing_oid, oid_b, oid_c], chunk_size=2
+                )
+            )
+            self.assertEqual(got, {oid_a: b"", oid_b: b"hello\nworld\n", oid_c: b"\x00bin\xffdata"})
+
+            # Non-zero cat-file exit raises RuntimeError
+            failed = subprocess.CompletedProcess(
+                ["git", "cat-file", "--batch"], 128, stdout=b"", stderr=b"fatal: bad object store"
+            )
+            with mock.patch.object(verify_integrity.subprocess, "run", return_value=failed):
+                with self.assertRaisesRegex(RuntimeError, "git cat-file --batch failed"):
+                    list(verify_integrity._iter_git_blobs_batch(root, [oid_a]))
+
+    def test_scan_git_ref_missing_ref_and_empty_tree_skips_cat_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._init_repo(root)
+            (root / "README.md").write_text("# hello\n", encoding="utf-8")
+            self._git(root, "add", "-A")
+            self._git(root, "commit", "-m", "docs only")
+
+            with self.assertRaisesRegex(RuntimeError, "git ls-tree failed"):
+                verify_integrity.scan_git_ref(root, "nonexistent-ref-xyz")
+
+            calls: list[list[str]] = []
+            real_run = verify_integrity.subprocess.run
+
+            def spy_run(*args, **kwargs):
+                calls.append(list(args[0]))
+                return real_run(*args, **kwargs)
+
+            with mock.patch.object(verify_integrity.subprocess, "run", side_effect=spy_run):
+                inv = verify_integrity.scan_git_ref(root, "HEAD")
+
+            self.assertEqual(len(calls), 1)
+            self.assertIn("ls-tree", calls[0])
+            self.assertEqual(inv["totals"]["tests"], 0)
+            self.assertEqual(inv["totals"]["test_files"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
