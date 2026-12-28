@@ -36,6 +36,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -171,6 +172,9 @@ def _gh_api_get(endpoint: str, *, binary: bool = False) -> Any:
         raise RuntimeError(f"GitHub API network error for {endpoint}: {exc.reason}") from exc
 
 
+_MAX_JOB_FETCH_WORKERS = 5
+
+
 def fetch_github_runs(
     repo: str,
     *,
@@ -194,16 +198,42 @@ def fetch_github_runs(
     payload = _gh_api_get(ep)
     runs = list(payload.get("workflow_runs", []))[:limit]
 
+    run_ids = [
+        run["id"]
+        for run in runs[:max_jobs_runs]
+        if run.get("id") is not None
+    ]
+
     jobs_by_run: dict[str, list[dict[str, Any]]] = {}
-    for run in runs[:max_jobs_runs]:
-        run_id = run.get("id")
-        if run_id is None:
-            continue
+    if len(run_ids) == 1:
+        run_id = run_ids[0]
         # filter=all returns jobs from EVERY run_attempt so reruns/flakes are visible!
         jobs_payload = _gh_api_get(
             f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100"
         )
         jobs_by_run[str(run_id)] = list(jobs_payload.get("jobs", []))
+    elif len(run_ids) > 1:
+        workers = min(_MAX_JOB_FETCH_WORKERS, len(run_ids))
+        # filter=all returns jobs from EVERY run_attempt so reruns/flakes are visible!
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (
+                    run_id,
+                    pool.submit(
+                        _gh_api_get,
+                        f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100",
+                    ),
+                )
+                for run_id in run_ids
+            ]
+            try:
+                for run_id, fut in futures:
+                    jobs_payload = fut.result()
+                    jobs_by_run[str(run_id)] = list(jobs_payload.get("jobs", []))
+            except Exception:
+                for _, fut in futures:
+                    fut.cancel()
+                raise
 
     return {
         "repo": repo,

@@ -4598,5 +4598,91 @@ class ScanGitRefBatchTests(unittest.TestCase):
             self.assertEqual(inv["totals"]["test_files"], 0)
 
 
+class FetchGithubRunsConcurrencyTests(unittest.TestCase):
+    def test_fetch_github_runs_bounded_parallel_preserves_order(self) -> None:
+        import threading
+
+        run_ids = [201, 202, 203, 204, 205, 206, 207, 208]
+        runs_payload = {
+            "workflow_runs": [{"id": rid} for rid in run_ids] + [{"id": None}, {"id": 999}]
+        }
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        # Barrier of 5 proves true concurrency (would time out if serial) while max_in_flight <= 5 proves bound.
+        barrier = threading.Barrier(ci_history._MAX_JOB_FETCH_WORKERS, timeout=5.0)
+        first_wave_done = threading.Event()
+        second_finished = threading.Event()
+        seen_wave = 0
+
+        def fake_get(endpoint: str, *, binary: bool = False):
+            nonlocal in_flight, max_in_flight, seen_wave
+            if endpoint.startswith("repos/acme/demo/actions/runs?"):
+                return runs_payload
+            rid = int(endpoint.split("/runs/")[1].split("/jobs")[0])
+            with lock:
+                in_flight += 1
+                if in_flight > max_in_flight:
+                    max_in_flight = in_flight
+                take_barrier = seen_wave < ci_history._MAX_JOB_FETCH_WORKERS
+                if take_barrier:
+                    seen_wave += 1
+            try:
+                if take_barrier:
+                    barrier.wait()
+                    first_wave_done.set()
+                else:
+                    first_wave_done.wait(timeout=5.0)
+                # Force run 201 to finish AFTER run 202 to verify deterministic dict order.
+                if rid == 201:
+                    second_finished.wait(timeout=5.0)
+                elif rid == 202:
+                    second_finished.set()
+                return {"jobs": [{"name": f"job-{rid}", "run_id": rid}]}
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        with mock.patch.object(ci_history, "_gh_api_get", side_effect=fake_get):
+            snap = ci_history.fetch_github_runs("acme/demo", limit=10, max_jobs_runs=8)
+
+        self.assertEqual(snap["repo"], "acme/demo")
+        self.assertEqual(len(snap["runs"]), 10)
+        self.assertEqual(list(snap["jobs_by_run"].keys()), [str(rid) for rid in run_ids])
+        for rid in run_ids:
+            self.assertEqual(snap["jobs_by_run"][str(rid)], [{"name": f"job-{rid}", "run_id": rid}])
+        self.assertEqual(max_in_flight, ci_history._MAX_JOB_FETCH_WORKERS)
+
+    def test_fetch_github_runs_error_propagation_and_small_fast_paths(self) -> None:
+        # 0 runs and 1 run skip ThreadPoolExecutor entirely
+        with mock.patch.object(ci_history, "ThreadPoolExecutor") as mock_pool:
+            with mock.patch.object(ci_history, "_gh_api_get", return_value={"workflow_runs": []}):
+                empty_snap = ci_history.fetch_github_runs("acme/demo", limit=5, max_jobs_runs=5)
+            self.assertEqual(empty_snap["jobs_by_run"], {})
+            self.assertEqual(mock_pool.call_count, 0)
+
+            def one_run_get(endpoint: str, *, binary: bool = False):
+                if "/jobs?" in endpoint:
+                    return {"jobs": [{"name": "ci"}]}
+                return {"workflow_runs": [{"id": None}, {"id": 42}]}
+
+            with mock.patch.object(ci_history, "_gh_api_get", side_effect=one_run_get):
+                single_snap = ci_history.fetch_github_runs("acme/demo", limit=5, max_jobs_runs=5)
+            self.assertEqual(single_snap["jobs_by_run"], {"42": [{"name": "ci"}]})
+            self.assertEqual(mock_pool.call_count, 0)
+
+        # Propagates RuntimeError from a failing job fetch cleanly
+        def failing_get(endpoint: str, *, binary: bool = False):
+            if "/runs/2/jobs?" in endpoint:
+                raise RuntimeError("GitHub API HTTP 403 for jobs: rate limit")
+            if "/jobs?" in endpoint:
+                return {"jobs": [{"name": "ok"}]}
+            return {"workflow_runs": [{"id": 1}, {"id": 2}, {"id": 3}]}
+
+        with mock.patch.object(ci_history, "_gh_api_get", side_effect=failing_get):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                ci_history.fetch_github_runs("acme/demo", limit=5, max_jobs_runs=5)
+
+
 if __name__ == "__main__":
     unittest.main()
