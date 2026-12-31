@@ -1216,6 +1216,44 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_summary_is_compact_and_preserves_strict_and_structured_output(self) -> None:
+        with mock.patch.object(greenlight.time, "perf_counter", return_value=0.0):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def invoke(*flags: str) -> tuple[int, str]:
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = greenlight.main([str(root), *flags])
+                    return code, output.getvalue()
+
+                for has_findings in (False, True):
+                    if has_findings:
+                        workflows = root / ".github" / "workflows"
+                        workflows.mkdir(parents=True)
+                        (workflows / "ci.yml").write_text(
+                            "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                            "    steps:\n      - run: pytest\n",
+                            encoding="utf-8",
+                        )
+                    with self.subTest(has_findings=has_findings):
+                        strict_code, raw = invoke("--format", "json", "--strict")
+                        data = json.loads(raw)
+                        score = data["scorecard"]
+                        self.assertEqual(strict_code, int(has_findings))
+                        code, summary = invoke("--summary", "--strict")
+                        self.assertEqual(code, strict_code)
+                        self.assertEqual(summary.splitlines(), [
+                            f"Greenlight Audit | Grade {score['grade']} ({score['score']}/100) | "
+                            f"CI {score['ci_findings']} | Tests {score['test_findings']} | {data['elapsed_ms']}ms"
+                        ])
+                        for fmt in ("json", "sarif", "markdown", "github"):
+                            with self.subTest(format=fmt):
+                                self.assertEqual(invoke("--format", fmt, "--summary", "--strict"),
+                                                 invoke("--format", fmt, "--strict"))
+                        self.assertEqual(invoke("--json", "--summary", "--strict"),
+                                         invoke("--json", "--strict"))
+
     def test_output_writes_all_formats_to_nested_utf8_files(self) -> None:
         # The report includes the elapsed time, so freeze the clock to compare two runs.
         frozen_clock = mock.patch.object(greenlight.time, "perf_counter", return_value=0.0)
@@ -5252,6 +5290,198 @@ class CSharpTestFiles(unittest.TestCase):
         for key in ("tests", "assertions", "strict_assertions", "skips"):
             self.assertEqual(metrics[key], 0)
 
+
+class PhpTestFiles(unittest.TestCase):
+    CODE = (
+        "<?php\n"
+        "class CartTest extends TestCase {\n"
+        "    public function testTotal(): void { sleep(1); $this->assertSame(3, $total); $this->assertTrue($ok); }\n"
+        "    #[Test]\n"
+        "    public function stock_is_counted(): void { usleep(500); self::assertEquals(2, $stock); }\n"
+        "    public function testSkip(): void { $this->markTestSkipped('flaky'); }\n"
+        "    public function testLater(): void { $this->markTestIncomplete('later'); }\n"
+        "}\n"
+        "test('pest total', function () { expect($x)->toBe(3); expect($y)->toBeTruthy(); });\n"
+        "it('pest skip', function () {})->skip('offline');\n"
+        "it('pest only', function () {})->only();\n"
+        "it('pest todo', function () {})->todo();\n"
+    )
+    EXAMPLES = (
+        "<?php\n"
+        "// sleep(1); $this->markTestSkipped('x');\n"
+        "# usleep(2); ->only()\n"
+        "/* sleep(3); $this->assertSame(1, 2); */\n"
+        "$example = \"sleep(4); $this->markTestIncomplete('x'); expect($a)->toBe(1);\";\n"
+        "$hash = '#'; $this->markTestSkipped('real');\n"
+        "$heredoc = <<<EOT\n"
+        "sleep(5); $this->markTestSkipped('no');\n"
+        "EOT;\n"
+        "$obj->sleep(1); Foo::usleep(2); $sleep(3);\n"
+    )
+
+    def test_audit_php_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CartTest.php").write_text(self.CODE, encoding="utf-8")
+            (root / "Cart.php").write_text("sleep(1);", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["php"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [
+                (3, "fixed-sleep"), (5, "fixed-sleep"),
+                (6, "skipped-test"), (7, "skipped-test"),
+                (10, "skipped-test"), (11, "focused-test"), (12, "skipped-test"),
+            ],
+        )
+
+    def test_integrity_counts_definitions_assertions_skips_and_only(self) -> None:
+        self.assertIn("**/*Test.php", greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("CartTest.php")), "php")
+        self.assertEqual(guardrail_hook.classify_file("CartTest.php"), "test")
+        kind, metrics = verify_integrity.measure_text("CartTest.php", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (8, 5, 3, 4, 1))
+        self.assertIsNone(verify_integrity.measure_text("Cart.php", self.CODE))
+
+    def test_hook_flags_skips_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "CartTest.php", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            "$this->markTestSkipped('flaky');", "$this->markTestIncomplete('later');",
+            "it('x', function () {})->skip();", "it('x', function () {})->only();",
+            "sleep(1);", "usleep(500);",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", "test('pest total', function () {});"))
+        self.assertIn(
+            "weakened assertions",
+            edit("$this->assertTrue($ok);", "$this->assertSame(3, $total);"),
+        )
+
+    def test_ignore_comments_strings_and_heredocs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CartTest.php"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            findings = audit_tests.audit_tests(path)["findings"]
+        # Only the real markTestSkipped after the quoted '#' counts.
+        self.assertEqual([(f["line"], f["rule"]) for f in findings], [(6, "skipped-test")])
+        _, metrics = verify_integrity.measure_text("CartTest.php", self.EXAMPLES)
+        for key in ("tests", "assertions", "strict_assertions", "only"):
+            self.assertEqual(metrics[key], 0)
+        self.assertEqual(metrics["skips"], 1)
+
+
+class RubyTestFiles(unittest.TestCase):
+    CODE = (
+        "RSpec.describe Cart do\n"
+        "  it 'totals' do\n"
+        "    sleep 1\n"
+        "    expect(total).to eq(3)\n"
+        "    expect(ok).to be_truthy\n"
+        "  end\n"
+        "  xit 'later' do\n"
+        "  end\n"
+        "  fit 'focused' do\n"
+        "    Kernel.sleep(1)\n"
+        "  end\n"
+        "  it 'pending one' do\n"
+        "    pending 'later'\n"
+        "  end\n"
+        "end\n"
+        "class CartTest < Minitest::Test\n"
+        "  def test_total\n"
+        "    assert_equal 3, total\n"
+        "    assert ok\n"
+        "  end\n"
+        "  def test_skip\n"
+        "    skip 'flaky'\n"
+        "  end\n"
+        "end\n"
+    )
+    EXAMPLES = (
+        "# sleep 9; xit 'no'\n"
+        "=begin\n"
+        "sleep 9\n"
+        "fit 'no'\n"
+        "=end\n"
+        "x = 'sleep 9; fit'\n"
+        "obj.sleep(1)\n"
+        "hash = '#'; skip 'real'\n"
+    )
+
+    def test_audit_ruby_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_spec.rb").write_text(self.CODE, encoding="utf-8")
+            (root / "cart.rb").write_text("sleep 1", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["ruby"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [
+                (3, "fixed-sleep"), (10, "fixed-sleep"),
+                (7, "skipped-test"), (13, "skipped-test"), (22, "skipped-test"),
+                (9, "focused-test"),
+            ],
+        )
+
+    def test_integrity_counts_definitions_assertions_skips_and_only(self) -> None:
+        for pattern in ("**/*_spec.rb", "**/*_test.rb", "**/test_*.rb"):
+            self.assertIn(pattern, greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("cart_spec.rb")), "ruby")
+        self.assertEqual(audit_tests.classify_test_file(Path("test_cart.rb")), "ruby")
+        self.assertEqual(guardrail_hook.classify_file("cart_test.rb"), "test")
+        kind, metrics = verify_integrity.measure_text("cart_spec.rb", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (6, 4, 2, 3, 1))
+        self.assertIsNone(verify_integrity.measure_text("cart.rb", self.CODE))
+
+    def test_hook_flags_skips_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "cart_spec.rb", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            "xit 'later' do", "fit 'focused' do", "skip 'flaky'", "pending 'later'",
+            "sleep 1", "Kernel.sleep(1)", "it 'x', focus: true do",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", "it 'totals' do\nend"))
+        self.assertIn(
+            "weakened assertions",
+            edit("expect(ok).to be_truthy", "expect(total).to eq(3)"),
+        )
+        self.assertIn(
+            "weakened assertions",
+            edit("assert ok", "assert_equal 3, total"),
+        )
+
+    def test_ignore_comments_strings_and_block_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cart_spec.rb"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(Path(tmp))
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(8, "skipped-test")],
+        )
 
 class JsFocusSkipFalsePositiveTests(unittest.TestCase):
     """`fit(` and `{ only|skip|todo }` only count where they focus or skip a test.

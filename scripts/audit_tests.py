@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency static test-suite speed & flakiness auditor for Greenlight.
 
-Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, and Rust using
+Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, PHP, and Ruby using
 Python's standard library only, reporting concrete speed/flakiness antipatterns
 with file:line, rule, severity, and a 1-line fix, plus a Vitest `isolate: false`
 partition map for JS/TS suites.
@@ -68,6 +68,8 @@ JS_TS_TEST_RE = re.compile(
 PY_TEST_RE = re.compile(r"^(?:test_.+\.py|.+_test\.py|conftest\.py)$")
 GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
+PHP_TEST_RE = re.compile(r"^.+Test\.php$")
+RUBY_TEST_RE = re.compile(r"^(?:.+_(?:spec|test)|test_.+)\.rb$")
 
 REGISTRY_IDENT_RE = re.compile(
     r"(?:registr(?:y|ies)|tools?|actions?|apps?|tables?|columns?|components?|routes?|endpoints?)",
@@ -146,6 +148,23 @@ CPP_SLEEP_RE = re.compile(r"\b(?:std::this_thread::sleep_for|u?sleep)\s*\(")
 RUST_IGNORE_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
 RUST_SLEEP_RE = re.compile(r"\b(?:(?:std::)?thread::sleep|tokio::time::sleep)\s*\(")
 
+# PHPUnit skips/incompletes and Pest ->skip()/->todo() chains. Pest ->only() is a
+# focus filter, counted separately like JS .only.
+PHP_SKIP_RE = re.compile(
+    r"(?:->|::)markTest(?:Skipped|Incomplete)\s*\(|->(?:skip|todo)\s*\("
+)
+PHP_ONLY_RE = re.compile(r"->only\s*\(")
+# Global sleep()/usleep() only: not $sleep(), $x->sleep(), or Foo::sleep().
+PHP_SLEEP_RE = re.compile(r"(?<![\w$>:-])\\?(?:sleep|usleep)\s*\(")
+PHP_HEREDOC_RE = re.compile(r"<<<[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n")
+
+# RSpec xit/xdescribe/xcontext and skip/pending; fit/fdescribe/fcontext and
+# `focus: true` metadata are focus filters, counted separately like JS .only.
+RUBY_SKIP_RE = re.compile(r"\b(?:xit|xdescribe|xcontext)\b|(?<![\w.])(?:skip|pending)(?=\s|\(|$)", re.M)
+RUBY_ONLY_RE = re.compile(r"\b(?:fit|fdescribe|fcontext)\b|\bfocus:\s*true\b")
+# Kernel.sleep and bare sleep, with or without parentheses: not obj.sleep.
+RUBY_SLEEP_RE = re.compile(r"(?<![\w.])(?:Kernel\.)?sleep\s*\(|(?<![\w.])sleep\s+\d")
+
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
     r"\b(?:time\.sleep|asyncio\.sleep|wait_for_timeout)\s*\("
@@ -172,7 +191,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'ruby') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -186,6 +205,10 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "csharp"
     if name.endswith(CPP_TEST_SUFFIXES):
         return "cpp"
+    if PHP_TEST_RE.match(name):
+        return "php"
+    if RUBY_TEST_RE.match(name):
+        return "ruby"
     if path.suffix == ".rs":
         try:
             rel_parts = path.relative_to(root).parts if root is not None else path.parts
@@ -205,11 +228,16 @@ def _safe_read(path: Path) -> str:
         return ""
 
 
-def _strip_c_style_comments(text: str, *, blank_strings: bool = False, cpp: bool = False) -> str:
+def _strip_c_style_comments(
+    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False, ruby: bool = False
+) -> str:
     """Replace // and /* */ comments with spaces while preserving newlines and string literals.
 
     With ``blank_strings``, the contents of string literals become spaces too (the quotes and
     every line break stay), so a pattern can no longer match inside a string or a test name.
+    With ``php``, ``#`` comments (but not ``#[Attribute]``), multi-line quoted strings, and
+    heredoc/nowdoc bodies are handled the PHP way. With ``ruby``, ``#`` comments and
+    ``=begin``/``=end`` blocks are stripped and ``//`` is not a comment.
     """
     out: list[str] = []
     n = len(text)
@@ -232,7 +260,7 @@ def _strip_c_style_comments(text: str, *, blank_strings: bool = False, cpp: bool
             if ch == in_str:
                 out.append(ch)
                 in_str = None
-            elif ch == "\n" and in_str != "`":
+            elif ch == "\n" and in_str != "`" and not php and not ruby:
                 out.append(ch)
                 in_str = None
             else:
@@ -258,13 +286,40 @@ def _strip_c_style_comments(text: str, *, blank_strings: bool = False, cpp: bool
                     i = end
                     continue
 
+        if php and ch == "<":
+            heredoc = PHP_HEREDOC_RE.match(text, i)
+            if heredoc:
+                label = heredoc[2]
+                end_match = re.search(
+                    rf"(?m)^[ \t]*{re.escape(label)}\b[^\n]*(?:\n|$)", text[heredoc.end():]
+                )
+                end = heredoc.end() + end_match.end() if end_match else n
+                out.extend(keep(c) for c in text[i:end])
+                i = end
+                continue
+
         if ch in {"'", '"', "`"}:
             in_str = ch
             out.append(ch)
             i += 1
             continue
 
-        if ch == "/" and nxt == "/":
+        if ruby and (i == 0 or text[i - 1] == "\n") and text.startswith("=begin", i):
+            end_match = re.search(r"(?m)^=end\b[^\n]*(?:\n|$)", text[i:])
+            end = i + end_match.end() if end_match else n
+            out.extend("\n" if c in _LINE_BREAKS else " " for c in text[i:end])
+            i = end
+            continue
+
+        if (php and ch == "#" and nxt != "[") or (ruby and ch == "#"):
+            out.append(" ")
+            i += 1
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if not ruby and ch == "/" and nxt == "/":
             out.append("  ")
             i += 2
             while i < n and text[i] != "\n":
@@ -272,7 +327,7 @@ def _strip_c_style_comments(text: str, *, blank_strings: bool = False, cpp: bool
                 i += 1
             continue
 
-        if ch == "/" and nxt == "*":
+        if not ruby and ch == "/" and nxt == "*":
             out.append("  ")
             i += 2
             while i < n:
@@ -1004,6 +1059,64 @@ def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True, php=True)
+    findings: list[Finding] = []
+    rules = (
+        (
+            PHP_SLEEP_RE, "fixed-sleep", "high",
+            "Fixed wait in a PHP test (`sleep()`/`usleep()`).",
+            "Wait for a condition or inject a controllable clock instead of sleeping.",
+        ),
+        (
+            PHP_SKIP_RE, "skipped-test", "info",
+            "Skipped or incomplete PHP test (`markTestSkipped`/`markTestIncomplete`/`->skip()`/`->todo()`).",
+            "Check why this test is skipped and restore coverage when possible.",
+        ),
+        (
+            PHP_ONLY_RE, "focused-test", "info",
+            "Focused Pest test (`->only()`) skips sibling tests in the file.",
+            "Remove `->only()` so the full test suite runs in CI.",
+        ),
+    )
+    for pattern, rule, severity, message, fix in rules:
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
+def _audit_ruby_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True, ruby=True)
+    findings: list[Finding] = []
+    rules = (
+        (
+            RUBY_SLEEP_RE, "fixed-sleep", "high",
+            "Fixed wait in a Ruby test (`sleep`).",
+            "Wait for a condition or inject a controllable clock instead of sleeping.",
+        ),
+        (
+            RUBY_SKIP_RE, "skipped-test", "info",
+            "Skipped or pending Ruby test (`xit`/`xdescribe`/`xcontext`/`skip`/`pending`).",
+            "Check why this test is skipped and restore coverage when possible.",
+        ),
+        (
+            RUBY_ONLY_RE, "focused-test", "info",
+            "Focused RSpec example (`fit`/`fdescribe`/`fcontext`/`focus: true`) skips sibling tests in the file.",
+            "Remove the focus filter so the full test suite runs in CI.",
+        ),
+    )
+    for pattern, rule, severity, message, fix in rules:
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
 def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
     if target.is_file():
         root = target.parent.resolve()
@@ -1071,7 +1184,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "ruby": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -1102,6 +1215,10 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_c_family_file(rel, text, stack))
         elif stack == "rust":
             findings.extend(_audit_rust_file(rel, text))
+        elif stack == "php":
+            findings.extend(_audit_php_file(rel, text))
+        elif stack == "ruby":
+            findings.extend(_audit_ruby_file(rel, text))
 
     severity_rank = {"high": 0, "medium": 1, "info": 2}
     if ignore_rules:

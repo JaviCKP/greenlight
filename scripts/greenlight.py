@@ -8,7 +8,7 @@ returns, estimated minutes saved per PR, Vitest isolate partition stats, and exa
 next commands.
 
 Usage:
-    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown,github} | --json] [--output PATH] [--strict] [--top N]
+    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown,github} | --json] [--output PATH] [--summary] [--strict] [--top N]
     python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
     python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
 """
@@ -141,6 +141,10 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "**/*Tests.cs",
     *(f"**/*{suffix}" for suffix in audit_tests.CPP_TEST_SUFFIXES),
     "**/*_test.rs",
+    "**/*Test.php",
+    "**/*_spec.rb",
+    "**/*_test.rb",
+    "**/test_*.rb",
     "**/tests/**",
 )
 
@@ -505,6 +509,14 @@ def run_audit(
     return result
 
 
+def format_summary(data: dict[str, Any]) -> str:
+    sc = data["scorecard"]
+    return (
+        f"Greenlight Audit | Grade {sc['grade']} ({sc['score']}/100) | "
+        f"CI {sc['ci_findings']} | Tests {sc['test_findings']} | {data['elapsed_ms']}ms"
+    )
+
+
 def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     sc = data["scorecard"]
     stack = data["stack"]
@@ -763,6 +775,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Alias for --format json.",
     )
     parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print one text summary line; other output formats are unchanged.",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit with code 1 if any CI finding or high-severity test finding is reported.",
@@ -877,6 +894,8 @@ def main(argv: list[str] | None = None) -> int:
         report = format_markdown(data, top=max(1, args.top))
     elif args.format == "github":
         report = format_github_annotations(data)
+    elif args.summary:
+        report = format_summary(data)
     else:
         report = format_report(data, top=max(1, args.top))
 
