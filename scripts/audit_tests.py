@@ -82,6 +82,18 @@ REGISTRY_IDENT_RE = re.compile(
 # Only a numeric first argument is a delay. Cypress also accepts aliases and arrays.
 JS_CYPRESS_WAIT_RE = re.compile(r"\bcy\.wait\s*\(\s*[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?\s*[,)]")
 JS_FIXED_SLEEP_RE = re.compile(r"\b(?:waitForTimeout|wait_for_timeout)\s*\(|" + JS_CYPRESS_WAIT_RE.pattern)
+# Promise-wrapped and timers/promises fixed sleeps. Only a positive numeric
+# literal delay counts; setTimeout(r, 0) is a macrotask yield, not a sleep.
+JS_PROMISE_SLEEP_RE = re.compile(
+    r"\bnew\s+Promise\s*\([^;]{0,300}?\bsetTimeout\s*\(\s*[\w$]+\s*,\s*[1-9][\d_]*\s*[,)]",
+    re.S,
+)
+JS_TIMERS_PROMISES_IMPORT_RE = re.compile(
+    r"(?:from\s*['\"](?:node:)?timers/promises['\"]|require\s*\(\s*['\"](?:node:)?timers/promises['\"]\s*\))"
+)
+JS_FAKE_TIMERS_RE = re.compile(
+    r"\b(?:vi|jest|sinon)\.useFakeTimers\s*\(|\buseFakeTimers\s*\(|\bmock\.timers\.enable\s*\("
+)
 JS_BROWSER_LAUNCH_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 JS_VITEST_MOCK_RE = re.compile(
     r"\b(?:vi\.(?:mock|doMock|resetModules|stubEnv|stubGlobal)|jest\.mock)\s*\("
@@ -189,6 +201,22 @@ PY_FALLBACK_SKIP_RE = re.compile(
     r"|\.skipTest\s*\(|\braise\s+(?:\w+\.)*SkipTest\b"
 )
 
+# Shared with the edit hook. Keep these language-specific: assert(true) in
+# Python, for example, checks a variable rather than the boolean literal.
+VACUOUS_ASSERTION_RE = {
+    "py": re.compile(r"(?m)^[ \t]*assert[ \t]+True[ \t]*(?=$|[,;])|\bself\.assertTrue\s*\(\s*True\s*\)"),
+    "js": re.compile(
+        r"\bexpect\s*\(\s*true\s*\)\s*\.\s*(?:to(?:Be|Equal)\s*\(\s*true\s*\)|toBeTruthy\s*\(\s*\))"
+        r"|\bassert(?:\.ok)?\s*\(\s*true\s*\)"
+    ),
+    "go": re.compile(r"\b(?:assert|require)\.True\s*\(\s*t\s*,\s*true\s*\)"),
+    "rs": re.compile(r"\b(?:debug_)?assert!\s*\(\s*true\s*\)"),
+    "java": re.compile(r"\bassertTrue\s*\(\s*true\s*\)"),
+    "cs": re.compile(r"\bAssert\.(?:Is)?True\s*\(\s*true\s*\)"),
+    "cpp": re.compile(r"\b(?:EXPECT|ASSERT)_TRUE\s*\(\s*true\s*\)"),
+    "php": re.compile(r"(?:->|::)assertTrue\s*\(\s*true\s*\)|\bexpect\s*\(\s*true\s*\)\s*->toBeTrue\s*\(\s*\)"),
+}
+
 
 @dataclass
 class Finding:
@@ -198,6 +226,14 @@ class Finding:
     line: int
     message: str
     fix: str
+
+
+def _vacuous_assertion(rel_path: str, line: int) -> Finding:
+    return Finding(
+        "vacuous-assertion", "medium", rel_path, line,
+        "This assertion checks a literal true value and always passes.",
+        "Assert the result of the operation or an observable side effect.",
+    )
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
@@ -244,6 +280,146 @@ def _safe_read(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
+
+_RUST_CFG_TEST_RE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:test\b|all\s*\([^)]*\btest\b)"
+)
+_RUST_RAW_STR_RE = re.compile(r'b?r(#*)"')
+_RUST_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+)
+_RUST_ITEM_RE = re.compile(
+    r"(?:\s|#\s*\[[^\]]*\]|\b(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+\w+)?)\b)*"
+    r"\b(?:mod|fn)\b[^;{]*"
+)
+
+
+def _mask_rust(text: str) -> str:
+    """Blank Rust comments, strings, raw strings and char/byte literals.
+
+    Newlines and length are preserved, so offsets and line numbers in the
+    masked text match the original. Lifetimes ('a, 'static) stay as code.
+    Block comments nest, as they do in Rust.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+
+    def blank(a: int, b: int) -> None:
+        for j in range(a, min(b, n)):
+            if out[j] not in _LINE_BREAKS:
+                out[j] = " "
+
+    while i < n:
+        ch = text[i]
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j); i = j
+        elif two == "/*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text[j:j + 2] == "/*":
+                    depth += 1; j += 2
+                elif text[j:j + 2] == "*/":
+                    depth -= 1; j += 2
+                else:
+                    j += 1
+            blank(i, j); i = j
+        elif ch == '"' or (ch == "b" and text[i + 1:i + 2] == '"'
+                           and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
+            j = i + 2 if ch == "b" else i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                elif text[j] == '"':
+                    j += 1; break
+                else:
+                    j += 1
+            blank(i, j); i = j
+        elif ch in ("r", "b") and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")) and (m := _RUST_RAW_STR_RE.match(text, i)):
+            hashes = m.group(1)
+            end = text.find('"' + hashes, m.end())
+            j = n if end < 0 else end + 1 + len(hashes)
+            blank(i, j); i = j
+        elif ch == "'" or (ch == "b" and text[i + 1:i + 2] == "'"):
+            # Char/byte literal ('{', '\\n', b'x') vs lifetime ('a, 'static):
+            # a literal closes with a quote after one char or an escape.
+            start = i + 1 if ch == "b" else i
+            m2 = _RUST_CHAR_LIT_RE.match(text, start)
+            if m2:
+                blank(i, m2.end()); i = m2.end()
+            else:
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def extract_rust_cfg_test_spans(text: str) -> list[tuple[int, str]]:
+    """(1-based start line, span text) for each #[cfg(test)] mod/fn block.
+
+    Compound #[cfg(all(test, ...))] counts. The span runs from the attribute
+    to the brace-balanced end of the item it annotates; a `mod x;` without a
+    body has no span. Spans nested inside another span are not repeated.
+    """
+    if "cfg" not in text or "test" not in text:
+        return []
+    masked = _mask_rust(text)
+    spans: list[tuple[int, str]] = []
+    covered_until = -1
+    for m in _RUST_CFG_TEST_RE.finditer(masked):
+        if m.start() < covered_until:
+            continue
+        # End of the attribute, then the item: skip further attributes and
+        # visibility/async/unsafe qualifiers up to mod/fn and its body brace.
+        depth, j = 0, m.start()
+        while j < len(masked):
+            if masked[j] == "[":
+                depth += 1
+            elif masked[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    j += 1; break
+            j += 1
+        item = _RUST_ITEM_RE.match(masked, j)
+        if not item or item.end() >= len(masked) or masked[item.end()] != "{":
+            continue
+        depth, k = 0, item.end()
+        while k < len(masked):
+            if masked[k] == "{":
+                depth += 1
+            elif masked[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    k += 1; break
+            k += 1
+        covered_until = k
+        spans.append((text.count("\n", 0, m.start()) + 1, text[m.start():k]))
+    return spans
+
+
+def rust_cfg_test_masked(text: str) -> str | None:
+    """The file with everything outside #[cfg(test)] spans blanked.
+
+    Line numbers match the original. None when there is no span.
+    """
+    spans = extract_rust_cfg_test_spans(text)
+    if not spans:
+        return None
+    keep = [False] * len(text)
+    # Re-derive offsets: spans come in order, search each from the last end.
+    pos = 0
+    for _, span in spans:
+        start = text.find(span, pos)
+        if start < 0:
+            continue
+        for j in range(start, start + len(span)):
+            keep[j] = True
+        pos = start + len(span)
+    return "".join(
+        ch if keep[i] or ch in _LINE_BREAKS else " " for i, ch in enumerate(text)
+    )
 
 
 def _strip_c_style_comments(
@@ -427,6 +603,43 @@ def js_option_markers(code_line: str, pattern: re.Pattern[str]) -> int:
     return len(pattern.findall(code_line, call.end())) if call else 0
 
 
+def js_promise_sleep_offsets(text: str) -> list[int]:
+    """Offsets of promise/timers-promises fixed sleeps in JS/TS test code.
+
+    Covers `new Promise(r => setTimeout(r, N))` and `timers/promises`
+    `setTimeout(N)` (direct, aliased, or namespaced), positive literal
+    delays only. Files that activate fake timers are exempt, and matches
+    inside comments or strings never count.
+    """
+    cleaned = _strip_c_style_comments(text)
+    if JS_FAKE_TIMERS_RE.search(cleaned):
+        return []
+    code = _strip_c_style_comments(text, blank_strings=True)
+    offsets = [m.start() for m in JS_PROMISE_SLEEP_RE.finditer(code)]
+
+    if JS_TIMERS_PROMISES_IMPORT_RE.search(cleaned):
+        names = {"setTimeout"}
+        for m in re.finditer(
+            r"\{([^}]*)\}\s*from\s*['\"](?:node:)?timers/promises['\"]", cleaned
+        ):
+            for part in m.group(1).split(","):
+                alias = re.match(r"\s*setTimeout\s+as\s+([\w$]+)\s*$", part)
+                if alias:
+                    names.add(alias.group(1))
+        for name in names:
+            for m in re.finditer(
+                rf"(?<![\w$.]){re.escape(name)}\s*\(\s*[1-9][\d_]*\s*[,)]", code
+            ):
+                # The Promise form already counted its setTimeout(r, N).
+                if not any(abs(m.start() - o) < 400 and o <= m.start() for o in offsets):
+                    offsets.append(m.start())
+        for m in re.finditer(
+            r"\b[\w$]+(?:\.promises)?\.setTimeout\s*\(\s*[1-9][\d_]*\s*[,)]", code
+        ):
+            offsets.append(m.start())
+    return sorted(offsets)
+
+
 def _attr_chain(node: ast.AST) -> list[str]:
     parts: list[str] = []
     cur: ast.AST = node
@@ -600,6 +813,8 @@ class _PythonTestVisitor(ast.NodeVisitor):
 
     def visit_Assert(self, node: ast.Assert) -> None:
         test = node.test
+        if isinstance(test, ast.Constant) and test.value is True:
+            self.findings.append(_vacuous_assertion(self.rel_path, node.lineno))
         if (
             isinstance(test, ast.Compare)
             and len(test.ops) == 1
@@ -635,6 +850,9 @@ class _PythonTestVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         chain = _attr_chain(node.func)
+        if (chain == ["self", "assertTrue"] and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value is True):
+            self.findings.append(_vacuous_assertion(self.rel_path, node.lineno))
 
         # 1. Fixed sleeps
         if chain in (["time", "sleep"], ["asyncio", "sleep"]) or (
@@ -794,6 +1012,28 @@ def _python_code(text: str) -> str:
     return "\n".join(lines)
 
 
+def vacuous_assertions(text: str, lang: str, *, cleaned: bool = False) -> list[tuple[int, str]]:
+    """Return line numbers and calls, blanking strings and comments before matching."""
+    pattern = VACUOUS_ASSERTION_RE.get(lang)
+    if not pattern or ("True" if lang == "py" else "true") not in text:
+        return []
+    if not cleaned:
+        text = _python_code(text) if lang == "py" else _strip_c_style_comments(
+            text, blank_strings=True, cpp=lang == "cpp", php=lang == "php"
+        )
+    matches = []
+    line, offset = 1, 0
+    for match in pattern.finditer(text):
+        line += text.count("\n", offset, match.start())
+        offset = match.start()
+        matches.append((line, " ".join(match.group().split())))
+    return matches
+
+
+def _audit_vacuous(rel_path: str, text: str, lang: str, *, cleaned: bool = False) -> list[Finding]:
+    return [_vacuous_assertion(rel_path, line) for line, _ in vacuous_assertions(text, lang, cleaned=cleaned)]
+
+
 def _audit_python_file(rel_path: str, path: Path, text: str) -> list[Finding]:
     is_conftest = path.name == "conftest.py"
     lines = text.splitlines()
@@ -816,6 +1056,8 @@ def _audit_python_fallback(
         if not stripped or stripped.startswith("#"):
             continue
         code = stripped.split("#", 1)[0]
+        if VACUOUS_ASSERTION_RE["py"].search(code):
+            findings.append(_vacuous_assertion(rel_path, idx))
         if PY_FALLBACK_SLEEP_RE.search(code):
             findings.append(
                 Finding(
@@ -869,7 +1111,7 @@ def _audit_js_ts_file(
     """Return (findings, uses_module_mocks)."""
     cleaned = _strip_c_style_comments(text)
     uses_mocks = bool(JS_VITEST_MOCK_RE.search(cleaned))
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, text, "js")
     focus_names = js_focus_names(cleaned, precleaned=True)
     # A template literal can contain a whole example test. Keep the line-based
     # fallback for a stray backtick in a regex, which could hide later calls.
@@ -943,6 +1185,18 @@ def _audit_js_ts_file(
                 )
             )
 
+    for offset in js_promise_sleep_offsets(text):
+        findings.append(
+            Finding(
+                rule="fixed-sleep",
+                severity="high",
+                file=rel_path,
+                line=text.count("\n", 0, offset) + 1,
+                message="Fixed promise sleep (`new Promise` + `setTimeout` / `timers/promises` `setTimeout`) detected.",
+                fix="Poll a condition (`vi.waitFor` / `waitFor`), await the event itself, or use fake timers (`vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync(...)`).",
+            )
+        )
+
     return findings, uses_mocks
 
 
@@ -966,6 +1220,7 @@ def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
         rel_path, text, GO_SLEEP_RE, "Fixed wait in a Go test (`time.Sleep`).",
         "Wait on a channel, use require.Eventually for a condition, or inject a controllable clock.",
     )
+    findings.extend(_audit_vacuous(rel_path, text, "go"))
     has_parallel = False
     first_setenv_line: int | None = None
 
@@ -1005,7 +1260,7 @@ def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
 
 def _audit_c_family_file(rel_path: str, text: str, stack: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, cpp=stack == "cpp")
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, cleaned, "cpp" if stack == "cpp" else "cs", cleaned=True)
     rules = (
         (
             CSHARP_SLEEP_RE, "fixed-sleep", "high", "Fixed wait in a C# test.",
@@ -1038,7 +1293,7 @@ def _audit_c_family_file(rel_path: str, text: str, stack: str) -> list[Finding]:
 
 def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text)
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, text, "java")
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
@@ -1081,11 +1336,16 @@ def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
 
 
 def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
+    if "tests" not in Path(rel_path).parts[:-1]:
+        masked = rust_cfg_test_masked(text)
+        if masked is not None:
+            text = masked
     cleaned = _strip_c_style_comments(text)
     findings = _audit_fixed_sleeps(
         rel_path, text, RUST_SLEEP_RE, "Fixed wait in a Rust test (`thread::sleep` or `tokio::time::sleep`).",
         "Use channels or condition-based waiting; for Tokio timer tests use a paused clock and advance it explicitly.",
     )
+    findings.extend(_audit_vacuous(rel_path, text, "rs"))
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
@@ -1178,7 +1438,7 @@ def _audit_elixir_file(rel_path: str, text: str) -> list[Finding]:
 
 def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, php=True)
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, cleaned, "php", cleaned=True)
     rules = (
         (
             PHP_SLEEP_RE, "fixed-sleep", "high",
@@ -1286,6 +1546,8 @@ def _collect_test_files(target: Path, include_files: set[str] | None = None) -> 
     if target.is_file():
         root = target.parent.resolve()
         stack = classify_test_file(target.resolve(), root)
+        if stack is None and target.suffix == ".rs" and extract_rust_cfg_test_spans(_safe_read(target)):
+            stack = "rust"
         if stack is None or (include_files is not None and target.name not in include_files):
             return root, []
         return root, [(target.resolve(), stack)]
@@ -1300,6 +1562,9 @@ def _collect_test_files(target: Path, include_files: set[str] | None = None) -> 
             if include_files is not None and fpath.relative_to(root).as_posix() not in include_files:
                 continue
             stack = classify_test_file(fpath, root)
+            if stack is None and fname.endswith(".rs"):
+                if extract_rust_cfg_test_spans(_safe_read(fpath)):
+                    stack = "rust"
             if stack is not None:
                 collected.append((fpath, stack))
     return root, collected
@@ -1347,7 +1612,8 @@ def detect_vitest_browser_mode(root: Path) -> bool:
 
 
 def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
-                include_files: set[str] | None = None) -> dict[str, Any]:
+                include_files: set[str] | None = None,
+                baseline: greenlight_config.Baseline | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     root, test_files = _collect_test_files(target, include_files)
     vitest_browser_mode = detect_vitest_browser_mode(root)
@@ -1403,6 +1669,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
         key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule)
     )
 
+    stats = greenlight_config.apply_baseline("tests", findings, baseline, include_files, ignore_rules)
     counts = {"high": 0, "medium": 0, "info": 0}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
@@ -1420,6 +1687,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
         "root": str(root),
         "files_scanned": len(test_files),
         "scanned_by_stack": scanned_by_stack,
+        **stats,
         "finding_count": len(findings),
         "counts_by_severity": counts,
         "findings": [asdict(f) for f in findings],
@@ -1442,6 +1710,8 @@ def format_report(data: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Greenlight Test Suite Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
+    if "suppressed_findings" in data:
+        lines.append(greenlight_config.baseline_summary(data))
     if "changed_since" in data:
         lines.append(f"Changed since: {data['changed_since']}")
 
@@ -1511,6 +1781,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "skipped-test": ('info', 'Skipped or xfailed test left in the suite.'),
     "spring-dirties-context": ('high', '@DirtiesContext reloads the Spring context between tests.'),
     "uncached-yaml-load": ('medium', 'yaml.safe_load executed inside a loop in a test file.'),
+    "vacuous-assertion": ('medium', 'Assertion checks a literal true value and always passes.'),
 }
 
 def main(argv: list[str] | None = None) -> int:
@@ -1558,8 +1829,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: target path not found: {target}", file=sys.stderr)
         return 2
 
-    ignored = greenlight_config.ignore_rules(target, args)
-    if ignored is None:
+    options = greenlight_config.audit_options(target, args)
+    if options is None:
         return 2
     try:
         include_files = (greenlight_config.changed_files(target, args.changed_since)
@@ -1567,7 +1838,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    data = audit_tests(target, ignore_rules=ignored, include_files=include_files)
+    data = audit_tests(target, ignore_rules=options[0], include_files=include_files, baseline=options[1])
+    if args.write_baseline is not None:
+        return greenlight_config.write_baseline(args.write_baseline, tests=data)
     if args.changed_since is not None:
         data["changed_since"] = args.changed_since
     if args.json:

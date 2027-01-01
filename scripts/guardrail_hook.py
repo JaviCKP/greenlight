@@ -56,7 +56,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 def _audit_tests() -> Any:
-    """Load shared test helpers on the first JS/TS, C#, C++, Dart, PHP or Elixir test edit."""
+    """Load the shared test helpers on the first test edit."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import audit_tests
@@ -143,7 +143,14 @@ def classify_file(file_path: str) -> str | None:
     if (
         ("/.github/workflows/" in low_norm or low_norm.startswith(".github/workflows/"))
         and path.suffix.lower() in {".yml", ".yaml"}
-    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"} or (
+    ) or name.lower() in {
+        ".gitlab-ci.yml",
+        ".gitlab-ci.yaml",
+        "azure-pipelines.yml",
+        "azure-pipelines.yaml",
+        ".azure-pipelines.yml",
+        ".azure-pipelines.yaml",
+    } or (
         ("/.circleci/" in low_norm or low_norm.startswith(".circleci/"))
         and low_name in {"config.yml", "config.yaml"}
     ):
@@ -221,10 +228,7 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # XCTest / Swift Testing skips
     ("XCTSkip(", re.compile(r"\bXCTSkip(?:Unless|If)?\s*\(")),
     ("@Test(.disabled", re.compile(r"@Test\s*\([^)]*\.disabled\b")),
-    # Vacuous assertions & early bare return in tests
-    ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
-    ("assert.ok(true)", re.compile(r"\bassert(?:\.ok)?\s*\(\s*true\s*\)")),
-    ("expect(true).toBe(true)", re.compile(r"\bexpect\s*\(\s*true\s*\)\s*\.\s*toBe\s*\(\s*true\s*\)")),
+    # Vacuous assertions use audit_tests.VACUOUS_ASSERTION_RE on whole snippets below.
     ("early return in test", re.compile(r"^\s*return(?:\s+None)?\s*;?\s*$")),
 )
 # JS/TS-only markers checked through audit_tests' shared helpers: an options object only
@@ -235,6 +239,7 @@ _JS_SCOPED_LABELS = frozenset({"{ skip: ... }", "{ todo: ... }", "{ only: true }
 WORKFLOW_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("|| true", re.compile(r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$)")),
     ("continue-on-error: true", re.compile(r"\bcontinue-on-error\s*:\s*true\b", re.I)),
+    ("continueOnError: true", re.compile(r"\bcontinueOnError\s*:\s*['\"]?true['\"]?\b", re.I)),
     ("allow_failure: true", re.compile(r"\ballow_failure\s*:\s*true\b", re.I)),
     ("if: false", re.compile(r"^\s*(?:-\s+)?if\s*:\s*['\"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['\"]?\s*$", re.I)),
     ("when: never", re.compile(r"^\s*(?:-\s+)?when\s*:\s*never\b", re.I)),
@@ -1222,6 +1227,31 @@ def _analyze_file_edits(
             add_hit("modified snapshot")
         return hits
 
+    # Inline Rust tests: src/**/*.rs is only a test file inside #[cfg(test)]
+    # spans. Edits that touch no span (production code) stay silent; snippets
+    # are masked to their spans when they carry the attribute, and otherwise
+    # matched against the spans of the full file.
+    if kind == "test" and file_path.lower().endswith(".rs") and "tests" not in Path(file_path.replace("\\", "/")).parts[:-1]:
+        audit = _audit_tests()
+        span_text = ""
+        if full_text:
+            span_text = "\n".join(span for _, span in audit.extract_rust_cfg_test_spans(full_text))
+        gated: list[tuple[str, str]] = []
+        for old_s, new_s in pairs:
+            masked_old = audit.rust_cfg_test_masked(old_s)
+            masked_new = audit.rust_cfg_test_masked(new_s)
+            if masked_old is not None or masked_new is not None:
+                gated.append((masked_old or "", masked_new or ""))
+            elif span_text and (new_s.strip() and new_s.strip() in span_text
+                                or old_s.strip() and (old_s.strip() in span_text
+                                or "#[test" in old_s or "assert" in old_s)):
+                gated.append((old_s, new_s))
+            elif not span_text and ("#[cfg(test)]" in old_s or "#[cfg(test)]" in new_s):
+                gated.append((old_s, new_s))
+        if not gated:
+            return hits
+        pairs = gated
+
     # 1. Test files
     if kind == "test":
         lang = _lang_for_test_file(file_path)
@@ -1233,8 +1263,9 @@ def _analyze_file_edits(
         old_strict = new_strict = 0
         old_tests = new_tests = 0
         has_old_context = False
-        js = _audit_tests() if lang == "js" else None
-        c_family = _audit_tests() if lang in {"cs", "cpp", "php", "rb", "scala", "swift"} else None
+        audit = _audit_tests()
+        js = audit if lang == "js" else None
+        c_family = audit if lang in {"cs", "cpp", "php", "rb", "scala", "swift"} else None
         if lang == "elixir":
             exunit = _audit_tests()
             skip_re, sleep_re = exunit.EXUNIT_SKIP_RE, exunit.EXUNIT_SLEEP_RE
@@ -1265,6 +1296,11 @@ def _analyze_file_edits(
         )
 
         for old_s, new_s in pairs:
+            if js is not None and ("setTimeout" in new_s or "timers/promises" in new_s):
+                context = full_text if full_text is not None else new_s
+                if not js.JS_FAKE_TIMERS_RE.search(context):
+                    if len(js.js_promise_sleep_offsets(new_s)) > len(js.js_promise_sleep_offsets(old_s)):
+                        add_hit("promise setTimeout sleep")
             if js is not None and "cy.wait" in new_s:
                 # Keep block comments and strings out of numeric Cypress waits.
                 old_code = js._strip_c_style_comments(old_s, blank_strings=True)
@@ -1297,12 +1333,18 @@ def _analyze_file_edits(
                     add_hit(wait)
                 if lang == "rb" and Counter(c_family.RUBY_ONLY_RE.findall(new_s)) - Counter(c_family.RUBY_ONLY_RE.findall(old_s)):
                     add_hit("Ruby focused test")
+            old_code, new_code = old_s, new_s
             if lang == "py":
-                python = _audit_tests()
-                added = _added_lines(python._python_code(old_s), python._python_code(new_s))
-            else:
-                added = _added_lines(old_s, new_s)
-            for raw in added:
+                old_code, new_code = audit._python_code(old_s), audit._python_code(new_s)
+            # A comment or string can start on a different line. Compare whole
+            # snippets before diffing lines, reusing the blanked code above.
+            if lang in audit.VACUOUS_ASSERTION_RE:
+                cleaned = lang == "py" or c_family is not None
+                before = audit.vacuous_assertions(old_code, lang, cleaned=cleaned)
+                after = audit.vacuous_assertions(new_code, lang, cleaned=cleaned)
+                for call in Counter(c for _, c in after) - Counter(c for _, c in before):
+                    add_hit(call)
+            for raw in _added_lines(old_code, new_code):
                 code = _strip_comment(raw, is_hash)
                 if not code:
                     continue
@@ -1660,6 +1702,8 @@ def _check_bash_details(
         parsed_diffs = _parse_unified_diff(diff_text)
         for rel_path in modified_paths:
             kind = classify_file(rel_path)
+            if kind is None and rel_path.lower().endswith(".rs"):
+                kind = "test"  # inline #[cfg(test)]; gated in _analyze_file_edits
             if kind is None:
                 continue
             old_s, new_s = parsed_diffs.get(rel_path, ("", ""))
@@ -1730,10 +1774,14 @@ def _evaluate_payload(payload: dict[str, Any]) -> tuple[str, str, list[str]] | N
         return None
 
     kind = classify_file(file_path)
+    pairs = _extract_edit_pairs(tool_name, tool_input)
+    if kind is None and file_path.lower().endswith(".rs"):
+        # Inline #[cfg(test)] tests in src/**/*.rs; _analyze_file_edits gates
+        # production-only edits back to silence.
+        kind = "test"
     if kind is None:
         return None
 
-    pairs = _extract_edit_pairs(tool_name, tool_input)
     if not pairs:
         return None
 

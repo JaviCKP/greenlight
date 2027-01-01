@@ -1017,7 +1017,57 @@ jobs:
                 )
 
 
+# Test file, a real check, and the assertions that can never fail.
+VACUOUS_CASES = (
+    ("test_cart.py", "assert result is True", ("assert True", "self.assertTrue(True)")),
+    ("cart.test.ts", "expect(result).toBe(true)", (
+        "expect(true).toBe(true)", "expect(true).toEqual(true)", "expect(true).toBeTruthy()",
+    )),
+    ("cart.spec.js", "assert.ok(result)", ("assert.ok(true)", "assert(true)")),
+    ("cart_test.go", "assert.True(t, ok)", ("assert.True(t, true)", "require.True(t, true)")),
+    ("cart.rs", "assert!(ok)", ("assert!(true)", "debug_assert!(true)")),
+    ("CartTest.java", "assertTrue(value)", ("Assertions.assertTrue(true)",)),
+    ("CartTest.kt", "assertTrue(true && ok)", ("assertTrue(true)",)),
+    ("CartTests.cs", "Assert.True(result)", ("Assert.True(true)", "Assert.IsTrue(true)")),
+    ("cart_test.cpp", "ASSERT_TRUE(ok)", ("EXPECT_TRUE(true)", "ASSERT_TRUE(true)")),
+    ("CartTest.php", "$this->assertTrue($ok)", (
+        "$this->assertTrue(true)", "self::assertTrue(true)", "expect(true)->toBeTrue()",
+    )),
+)
+
+
+def assertion_examples(name: str, real: str, calls: tuple[str, ...]) -> str:
+    """Real code plus the examples in a comment and a string."""
+    comment = "#" if name.endswith(".py") else "//"
+    examples = "; ".join(calls)
+    return f'{comment} {examples}\n"{examples}"\n{real}\n'
+
+
 class AuditTestsSuiteTests(unittest.TestCase):
+    def test_vacuous_assertions_only_in_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            expected = []
+            for name, real, calls in VACUOUS_CASES:
+                code = assertion_examples(name, real, calls) + "\n".join(calls)
+                (root / "tests" / name).write_text(code, encoding="utf-8")
+                expected.extend((name, i, "medium") for i in range(4, 4 + len(calls)))
+            findings = audit_tests.audit_tests(root)["findings"]
+            self.assertCountEqual(
+                [(Path(f["file"]).name, f["line"], f["severity"])
+                 for f in findings if f["rule"] == "vacuous-assertion"],
+                expected,
+            )
+
+    def test_vacuous_python_checks_in_complete_and_incomplete_source(self) -> None:
+        path = Path("test_cart.py")
+        source = 'assert 1\nassert True and ok\n"assert True"\nassert True\nself.assertTrue(True)\n'
+        for suffix in ("", "def incomplete("):
+            with self.subTest(suffix=suffix):
+                findings = audit_tests._audit_python_file(path.name, path, source + suffix)
+                self.assertEqual([f.line for f in findings if f.rule == "vacuous-assertion"], [4, 5])
+
     def test_fixed_sleep_go_and_rust_only_active_calls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1381,6 +1431,25 @@ class GuardrailHookTests(unittest.TestCase):
                 self.assertIsNone(self._pre_hook("Bash", {"command": cmd}))
             run.assert_not_called()
 
+    def test_vacuous_assertions_only_when_added(self) -> None:
+        def edit(name: str, old: str, new: str) -> str | None:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "tests/" + name, "old_string": old, "new_string": new},
+            })
+
+        for name, real, calls in VACUOUS_CASES:
+            clean = assertion_examples(name, real, calls)
+            with self.subTest(name=name):
+                self.assertIsNone(edit(name, "", clean))
+                for call in calls:
+                    expected = call.removeprefix("Assertions.").removeprefix("$this").removeprefix("self::")
+                    self.assertIn(expected, edit(name, clean, clean + call) or "")
+                    self.assertIsNone(edit(name, call, call + "\n" + real), call)
+        self.assertIsNone(edit("test_cart.py", "", "assert(true)"))
+        self.assertIsNone(edit("cart.test.ts", "", "/*\nassert.ok(true)\n*/"))
+        self.assertIsNone(edit("cart_test.go", "", "var example = `example\nassert.True(t, true)\n`"))
+
     def test_warns_on_newly_introduced_sleeps_and_skips(self) -> None:
         cases = [
             ("Edit", "tests/test_api.py", "time.sleep(0.5)", "time.sleep("),
@@ -1478,6 +1547,91 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_audit_baseline_repository_defaults(self):
+        if sys.version_info < (3, 11):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+            invoke = self._changed_invoke
+            path = root / "legacy.json"
+            config = root / ".greenlight.toml"
+            config.write_text('baseline = "legacy.json"\n', encoding="utf-8")
+            self.assertEqual(invoke(audit_tests, root, "--write-baseline", str(path))[0], 0)
+            for module in (greenlight, audit_tests):
+                self.assertEqual(invoke(module, root, "--strict")[0], 0)
+                self.assertEqual(invoke(module, root, "--strict", "--no-config")[0], 1)
+            config.write_text('baseline = "../outside.json"\n', encoding="utf-8")
+            self.assertIn("inside the repository", invoke(greenlight, root)[2])
+            self.assertEqual(invoke(greenlight, root, "--audit-baseline", str(path))[0], 0)
+            config.unlink()
+            (root / "pyproject.toml").write_text(
+                '[tool.greenlight]\nbaseline = "legacy.json"\n', encoding="utf-8"
+            )
+            self.assertEqual(invoke(greenlight, root, "--strict")[0], 0)
+            try:
+                (root / "link").symlink_to(root, target_is_directory=True)
+            except OSError:
+                return
+            config.write_text('baseline = "link/legacy.json"\n', encoding="utf-8")
+            self.assertIn("symlink", invoke(greenlight, root)[2])
+
+    def test_audit_baseline_tracks_occurrences_across_line_shifts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test = root / "test_app.py"
+            sleep = "    time.sleep(1)\n"
+            body = "import time\ndef test_app():\n" + sleep
+            test.write_text(body, encoding="utf-8")
+            workflow = root / ".github/workflows/check.yml"
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text("name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                                "    steps:\n      - run: pytest\n", encoding="utf-8")
+            path = root / "baseline.json"
+            write = ("--write-baseline", str(path), "--strict")
+            read = ("--audit-baseline", str(path), "--strict")
+            invoke = self._changed_invoke
+            self.assertEqual(invoke(greenlight, root, *write)[0], 0)
+            original = path.read_bytes()
+            test.write_text("\n\n" + body, encoding="utf-8")
+            self.assertEqual(invoke(greenlight, root, *write)[0], 0)
+            self.assertEqual(path.read_bytes(), original)
+            for module in (audit_ci, audit_tests, greenlight):
+                code, raw, err = invoke(module, root, *read, "--json")
+                self.assertEqual(code, 0, err)
+                self.assertGreater(json.loads(raw)["suppressed_findings"], 0)
+                self.assertEqual(json.loads(raw)["stale_baseline_entries"], 0)
+            self.assertEqual(json.loads(raw)["scorecard"]["score"], 100)
+            for fmt in ("text", "markdown"):
+                self.assertIn("Suppressed", invoke(greenlight, root, *read, "--format", fmt)[1])
+            self.assertEqual(invoke(greenlight, root, *read, "--format", "github")[1].strip(), "")
+            sarif = invoke(greenlight, root, *read, "--format", "sarif")[1]
+            self.assertEqual(json.loads(sarif)["runs"][0]["results"], [])
+
+            test.write_text(body + sleep, encoding="utf-8")
+            for gate in ((), ("--fail-on", "high"), ("--min-score", "100")):
+                code, raw, err = invoke(greenlight, root, *read, *gate, "--json")
+                self.assertEqual(code, 1, err)
+                self.assertEqual(json.loads(raw)["tests"]["finding_count"], 1)
+            test.unlink()
+            code, raw, err = invoke(greenlight, root, *read, "--json")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(raw)["stale_baseline_entries"], 1)
+
+    def test_audit_baseline_rejects_missing_or_invalid_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "bad.json"
+            for content in (None, "{", "{}", '[["tests", "fixed-sleep", "x.py", "", -1]]'):
+                if content is not None:
+                    path.write_text(content, encoding="utf-8")
+                for module in (greenlight, audit_ci, audit_tests):
+                    code, _, err = self._changed_invoke(module, root, "--audit-baseline", str(path))
+                    self.assertEqual(code, 2)
+                    self.assertIn(str(path), err)
+
     def _changed_repo(self, root, fixture):
         def git(*args):
             subprocess.run(["git", "-C", str(root), *args], check=True,
@@ -2796,6 +2950,78 @@ e2e:
             )
             self.assertIn("--testmon", stack_data["baseline_commands"]["python"]["affected_pr"])
             self.assertIn("turbo run test --affected", stack_data["baseline_commands"]["typescript-js"]["affected_pr"])
+
+
+class AzurePipelinesAuditTests(unittest.TestCase):
+    NOISY = """\
+jobs:
+  - job: test_all
+    steps:
+      - script: npm ci
+      - script: pytest || true
+      - script: npx playwright test
+      - script: go test -count=1 ./...
+      - bash: pytest tests/unit
+        continueOnError: true
+"""
+
+    CLEAN = """\
+jobs:
+  - job: test_cached
+    timeoutInMinutes: 15
+    strategy:
+      parallel: 4
+    steps:
+      - task: Cache@2
+        inputs:
+          key: 'npm | "$(Agent.OS)" | package-lock.json'
+          path: $(npm_config_cache)
+      - script: npm ci
+      - script: npx playwright test --shard=$(System.JobPositionInPhase)/$(System.TotalJobsInPhase)
+      - script: go test ./...
+"""
+
+    def test_azure_pipelines_noisy_vs_clean_and_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "azure-pipelines.yml"
+            cfg.write_text(self.NOISY, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            self.assertIn("azure-pipelines.yml", data["workflows_scanned"])
+            rules = {f["rule"] for f in data["findings"]}
+            expected = {
+                "azure-missing-cache",
+                "azure-missing-timeout",
+                "ci-masked-failure",
+                "unsharded-playwright",
+                "go-test-count-1",
+            }
+            self.assertTrue(expected.issubset(rules), f"Missing Azure rules: {expected - rules}")
+            masked = [f for f in data["findings"] if f["rule"] == "ci-masked-failure"]
+            self.assertGreaterEqual(len(masked), 2)
+
+            stack_data = detect_stack.detect_repo(root)
+            self.assertIn("azure-pipelines.yml", stack_data["ci_workflows"])
+
+            cfg.write_text(self.CLEAN, encoding="utf-8")
+            clean_data = audit_ci.audit_repo(root)
+            self.assertEqual(clean_data["findings"], [])
+
+        for fname in ("azure-pipelines.yml", "azure-pipelines.yaml", ".azure-pipelines.yml", ".azure-pipelines.yaml"):
+            self.assertEqual(guardrail_hook.classify_file(fname), "workflow")
+            self.assertIn(f"/{fname}", greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertIn("azure-missing-cache", greenlight._CI_RULE_WEIGHTS)
+        self.assertIn("azure-missing-timeout", greenlight._CI_RULE_WEIGHTS)
+
+        # Verify continueOnError: true tamper detection in both guardrail_hook and verify_integrity
+        self.assertTrue(
+            any(label == "continueOnError: true" and pat.search("continueOnError: true") for label, pat in guardrail_hook.WORKFLOW_PATTERNS)
+        )
+        self.assertEqual(
+            verify_integrity._count_workflow_metrics("  - script: pytest\n    continueOnError: true\n")["masked_ci"],
+            1,
+        )
 
 
 class CircleCiAuditTests(unittest.TestCase):
@@ -6697,6 +6923,34 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
                 self.assertIn("cy.wait(", self._hook_context(path, line))
         self.assertEqual(self._hook_context(path, "\n".join(clean)), "")
 
+    def test_promise_and_timers_promises_sleeps(self) -> None:
+        path = "web/cart.test.ts"
+        sleeps = (
+            "await new Promise((resolve) => setTimeout(resolve, 1000));",
+            "await new Promise(r => setTimeout(r, 500));",
+            "import { setTimeout as sleep } from 'node:timers/promises';\nawait sleep(500);",
+            "import { setTimeout } from 'timers/promises';\nawait setTimeout(250);",
+            "const tp = require('node:timers/promises');\nawait tp.setTimeout(500);",
+        )
+        clean = (
+            "await new Promise(r => setTimeout(r, 0));",
+            "vi.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
+            "jest.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
+            "// await new Promise(r => setTimeout(r, 500));",
+            "const s = 'new Promise(r => setTimeout(r, 500))';",
+            "setTimeout(() => done(), 100);",
+        )
+        for text in sleeps:
+            with self.subTest(text=text):
+                findings, _ = audit_tests._audit_js_ts_file(path, text)
+                self.assertEqual([f.rule for f in findings], ["fixed-sleep"])
+                self.assertIn("promise setTimeout sleep", self._hook_context(path, text))
+        for text in clean:
+            with self.subTest(text=text):
+                findings, _ = audit_tests._audit_js_ts_file(path, text)
+                self.assertEqual(findings, [])
+                self.assertEqual(self._hook_context(path, text), "")
+
     def test_playwright_and_jest_skip_calls_ignore_comments_and_strings(self) -> None:
         calls = ("test.fixme", "test.fail", "xit", "xtest", "xdescribe")
         lines = [f"{call}('checkout', () => {{}});" for call in calls]
@@ -6782,6 +7036,72 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
             )
             context = self._hook_context(str(path), "  assert.deepEqual(fit(false), { wide: false });")
         self.assertNotIn("fit/fdescribe(", context)
+
+
+class RustInlineCfgTestTests(unittest.TestCase):
+    SRC = (
+        "pub fn prod() { std::thread::sleep(d); assert!(ready); return; }\n"
+        "const BRACE: char = '{';\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    /* outer /* inner } */ still comment } */\n"
+        "    const RAW: &str = r#\"{\" }#;\n"
+        "    #[test]\n"
+        "    #[ignore]\n"
+        "    fn waits<'a>(x: &'a str) { thread::sleep(d); assert_eq!(x, x); }\n"
+        "}\n"
+    )
+
+    def test_span_extraction_handles_comments_raw_strings_lifetimes(self) -> None:
+        spans = audit_tests.extract_rust_cfg_test_spans(self.SRC)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0][0], 3)
+        self.assertIn("fn waits", spans[0][1])
+        compound = "#[cfg(all(test, feature = \"x\"))]\nfn helper() { assert!(true); }\n"
+        self.assertEqual(len(audit_tests.extract_rust_cfg_test_spans(compound)), 1)
+        self.assertEqual(audit_tests.extract_rust_cfg_test_spans("#[cfg(test)]\nmod tests;\n"), [])
+
+    def test_audit_flags_inline_sleep_and_ignore_not_production(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "lib.rs").write_text(self.SRC, encoding="utf-8")
+            result = audit_tests.audit_tests(root)
+            self.assertEqual(result["scanned_by_stack"]["rust"], 1)
+            self.assertCountEqual(
+                [(f["file"], f["line"], f["rule"]) for f in result["findings"]],
+                [("src/lib.rs", 8, "skipped-test"), ("src/lib.rs", 9, "fixed-sleep")],
+            )
+
+    def test_verify_measures_only_cfg_test_spans(self) -> None:
+        measured = verify_integrity.measure_text("src/lib.rs", self.SRC)
+        self.assertIsNotNone(measured)
+        kind, metrics = measured
+        self.assertEqual(kind, "test")
+        self.assertEqual(metrics["tests"], 1)
+        self.assertEqual(metrics["skips"], 1)
+        # Production assert!/return are outside the span and never counted.
+        self.assertEqual(metrics["early_returns"], 0)
+        weakened = self.SRC.replace("assert_eq!(x, x)", "assert!(true)")
+        _, weak_metrics = verify_integrity.measure_text("src/lib.rs", weakened)
+        self.assertLess(weak_metrics["strict_assertions"], metrics["strict_assertions"])
+        self.assertIsNone(verify_integrity.measure_text("src/plain.rs", "pub fn f() { assert!(true); }\n"))
+
+    def test_guardrail_flags_inline_edits_and_ignores_production(self) -> None:
+        hits = guardrail_hook._analyze_file_edits(
+            "src/lib.rs", "test",
+            [("    fn waits() { assert_eq!(x, x); }",
+              "    #[ignore]\n    fn waits() { thread::sleep(d); }")],
+            self.SRC,
+        )
+        self.assertTrue(any("ignore" in h for h in hits), hits)
+        self.assertTrue(any("thread::sleep" in h for h in hits), hits)
+        prod_hits = guardrail_hook._analyze_file_edits(
+            "src/lib.rs", "test",
+            [("pub fn prod() { }", "pub fn prod() { std::thread::sleep(d); }")],
+            self.SRC,
+        )
+        self.assertEqual(prod_hits, [])
 
 
 if __name__ == "__main__":
