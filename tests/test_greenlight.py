@@ -2210,6 +2210,43 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
         self.assertEqual(data["scorecard"]["score"], 100)
         self.assertFalse(data["scorecard"]["strict_fail"])
 
+    def test_history_ranks_only_the_current_audit_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n", encoding="utf-8"
+            )
+            snapshot = root / "history.json"
+            snapshot.write_text('{"runs":[]}', encoding="utf-8")
+            rule = "missing-timeout-minutes"
+            standalone = ci_history.analyze_history({"runs": []}, repo_root=root)
+            self.assertIn(rule, [f["rule"] for f in standalone["impact_ranked_findings"]])
+
+            for flags, expected in [
+                (["--only-rule", rule], [rule]),
+                (["--only-rule", rule, "--ignore-rule", rule], []),
+                (["--only-rule", "fixed-sleep"], []),
+            ]:
+                with self.subTest(flags=flags):
+                    output = io.StringIO()
+                    with mock.patch.object(audit_ci, "audit_repo", wraps=audit_ci.audit_repo) as audit:
+                        with redirect_stdout(output):
+                            code = greenlight.main([tmp, "--json", "--history-json", str(snapshot), *flags])
+                    self.assertEqual(code, 0)
+                    data = json.loads(output.getvalue())
+                    ranked = data["ci_history"]["impact_ranked_findings"]
+                    self.assertEqual([f["rule"] for f in ranked], expected)
+                    self.assertEqual(data["scorecard"]["est_minutes_saved_per_pr"],
+                                     sum(f["est_minutes_saved_per_pr"] for f in ranked))
+                    audit.assert_called_once()
+
+            with mock.patch.object(ci_history, "fetch_github_runs", return_value={"runs": []}):
+                live = greenlight.run_audit(root, with_history=True, repo="demo/shop", ignore_rules={rule})
+            self.assertNotIn(rule, [f["rule"] for f in live["ci_history"]["impact_ranked_findings"]])
+
     def test_only_rule_across_audit_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
