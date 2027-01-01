@@ -213,6 +213,14 @@ def detect_repo(root: Path) -> dict[str, Any]:
             ci_workflows.append(rel_cc)
             workflow_texts.append((rel_cc, _safe_read(cc_path)))
 
+    # Scan Azure Pipelines explicitly
+    for az_name in ("azure-pipelines.yml", "azure-pipelines.yaml", ".azure-pipelines.yml", ".azure-pipelines.yaml"):
+        az_path = root / az_name
+        if az_path.is_file():
+            rel_az = _rel(root, az_path)
+            ci_workflows.append(rel_az)
+            workflow_texts.append((rel_az, _safe_read(az_path)))
+
     # Check .config/nextest.toml explicitly
     nextest_cfg = root / ".config" / "nextest.toml"
     if nextest_cfg.is_file():

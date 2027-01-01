@@ -2712,6 +2712,188 @@ def audit_bitbucket_pipelines(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+_AZURE_INSTALL_RE = re.compile(
+    r"\b(?:pip3?\s+install|npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|cargo\s+(?:fetch|build|test|check)|go\s+test|dotnet\s+restore|mvn\b|gradle\w*)\b",
+    re.I,
+)
+_AZURE_CACHE_RE = re.compile(r"\btask\s*:\s*['\"]?Cache@2\b", re.I)
+_AZURE_TIMEOUT_RE = re.compile(r"^\s*timeoutInMinutes\s*:\s*['\"]?(\d+)", re.M)
+_AZURE_CONTINUE_RE = re.compile(r"\bcontinueOnError\s*:\s*['\"]?true['\"]?\b", re.I)
+_AZURE_PARALLEL_RE = re.compile(r"^\s*parallel\s*:\s*['\"]?([2-9]|\d{2,})\b", re.M)
+_AZURE_PLAYWRIGHT_RE = re.compile(r"\bplaywright\s+test\b", re.I)
+_AZURE_STEP_START_RE = re.compile(
+    r"^(\s*)-\s+(script|bash|pwsh|powershell|task)\s*:\s*(.*)$"
+)
+_AZURE_JOB_START_RE = re.compile(r"^(\s*)-\s+job\s*:\s*(.+)$")
+
+
+def _extract_azure_steps(rows: list[tuple[int, str]]) -> list[tuple[int, str, bool, list[tuple[int, str]]]]:
+    """Return list of (line, body_text, continue_on_error, cmd_lines) for Azure steps."""
+    steps: list[tuple[int, str, bool, list[tuple[int, str]]]] = []
+    i = 0
+    n = len(rows)
+    while i < n:
+        ln, raw = rows[i]
+        m = _AZURE_STEP_START_RE.match(raw)
+        if not m:
+            i += 1
+            continue
+        step_indent = len(m.group(1))
+        kind = m.group(2)
+        val = m.group(3).strip()
+        end = next(
+            (j for j in range(i + 1, n) if _indent(rows[j][1]) <= step_indent),
+            n,
+        )
+        block = rows[i + 1 : end]
+        cmd_lines: list[tuple[int, str]] = []
+        continue_on_error = False
+        if kind != "task":
+            if val in {"|", "|-", "|+", ">", ">-", ">+"}:
+                for bln, braw in block:
+                    if _indent(braw) > step_indent + 2 or (
+                        block and _indent(braw) == _indent(block[0][1])
+                    ):
+                        stripped = braw.strip()
+                        if _AZURE_CONTINUE_RE.search(stripped):
+                            continue_on_error = True
+                        elif not re.match(r"^(?:displayName|condition|enabled|env|inputs|workingDirectory|targetType|name|timeoutInMinutes)\s*:", stripped):
+                            cmd_lines.append((bln, stripped))
+            elif val:
+                cmd_lines.append((ln, _unquote(val)))
+        for bln, braw in block:
+            bstripped = braw.strip()
+            if _AZURE_CONTINUE_RE.search(bstripped):
+                continue_on_error = True
+            if kind == "task" and bstripped.startswith("script:"):
+                sv = bstripped.split(":", 1)[1].strip()
+                if sv and sv not in {"|", "|-", "|+", ">", ">-", ">+"}:
+                    cmd_lines.append((bln, _unquote(sv)))
+        # Capture multiline inputs.script for tasks such as Bash@3 / PowerShell@2
+        if kind == "task":
+            for k, (bln, braw) in enumerate(block):
+                if re.match(r"^\s*script\s*:\s*[|>][-+]?\s*$", braw):
+                    s_ind = _indent(braw)
+                    for cln, craw in block[k + 1 :]:
+                        if _indent(craw) <= s_ind:
+                            break
+                        cmd_lines.append((cln, craw.strip()))
+        full_body = raw + ("\n" + "\n".join(b for _, b in block) if block else "")
+        steps.append((ln, full_body, continue_on_error, cmd_lines))
+        i = end
+    return steps
+
+
+def audit_azure_pipelines(rel_path: str, text: str) -> list[Finding]:
+    """Audit root Azure Pipelines YAML files using stdlib only."""
+    rows = [(i, _strip_comment(raw).rstrip()) for i, raw in enumerate(text.splitlines(), start=1)]
+    rows = [(i, raw) for i, raw in rows if raw.strip()]
+
+    job_slices: list[tuple[str, int, list[tuple[int, str]]]] = []
+    for idx, (ln, raw) in enumerate(rows):
+        jm = _AZURE_JOB_START_RE.match(raw)
+        if not jm:
+            continue
+        job_ind = len(jm.group(1))
+        end = next(
+            (k for k in range(idx + 1, len(rows)) if _indent(rows[k][1]) <= job_ind),
+            len(rows),
+        )
+        job_slices.append((_unquote(jm.group(2).strip()) or f"job at line {ln}", ln, rows[idx : end]))
+
+    if not job_slices:
+        if rows:
+            job_slices.append(("pipeline", rows[0][0], rows))
+        else:
+            return []
+
+    findings: list[Finding] = []
+    for job_name, job_line, jrows in job_slices:
+        jtext = "\n".join(r for _, r in jrows)
+        has_cache = bool(_AZURE_CACHE_RE.search(jtext))
+        has_timeout = bool(_AZURE_TIMEOUT_RE.search(jtext))
+        has_parallel = bool(_AZURE_PARALLEL_RE.search(jtext))
+        # Job-level continueOnError sits directly under the job header, not inside steps:
+        steps_idx = next(
+            (k for k, (_, r) in enumerate(jrows) if re.match(r"^\s*steps\s*:", r)),
+            len(jrows),
+        )
+        job_header_text = "\n".join(r for _, r in jrows[:steps_idx])
+        job_continue_on_error = bool(_AZURE_CONTINUE_RE.search(job_header_text))
+
+        steps = _extract_azure_steps(jrows)
+        all_cmds = [cmd for _, _, _, cmds in steps for _, cmd in cmds]
+        all_body = "\n".join(all_cmds)
+        is_test = bool(TEST_CMD_RE.search(all_body) or JS_TS_TEST_CMD_RE.search(all_body))
+        is_build = bool(FRONTEND_BUILD_CMD_RE.search(all_body) or _BITBUCKET_BUILD_RE.search(all_body))
+        has_install = bool(_AZURE_INSTALL_RE.search(all_body))
+
+        def add(rule: str, severity: str, at: int, message: str, fix: str) -> None:
+            findings.append(Finding(rule, severity, rel_path, at, job_name, message, fix))
+
+        if not has_cache and has_install:
+            add(
+                "azure-missing-cache",
+                "medium",
+                job_line,
+                f"Azure Pipelines job `{job_name}` installs or builds dependencies without a `Cache@2` task.",
+                "Add a `Cache@2` task keyed on your lockfile/dependency manifest before installing.",
+            )
+        if not has_timeout and (is_test or is_build):
+            add(
+                "azure-missing-timeout",
+                "low",
+                job_line,
+                f"Azure Pipelines test/build job `{job_name}` omits `timeoutInMinutes` (defaults to 60 minutes).",
+                "Set an explicit `timeoutInMinutes` value matching expected job runtime.",
+            )
+        if job_continue_on_error and is_test:
+            add(
+                "ci-masked-failure",
+                "high",
+                job_line,
+                f"Azure Pipelines job `{job_name}` sets `continueOnError: true` on a test job, masking failures.",
+                "Remove `continueOnError: true` so failing tests fail the pipeline.",
+            )
+        for sln, _sbody, s_continue, scmds in steps:
+            s_text = "\n".join(cmd for _, cmd in scmds)
+            s_is_test = bool(TEST_CMD_RE.search(s_text) or JS_TS_TEST_CMD_RE.search(s_text))
+            if s_continue and s_is_test:
+                add(
+                    "ci-masked-failure",
+                    "high",
+                    sln,
+                    f"Test step in Azure Pipelines job `{job_name}` sets `continueOnError: true`, masking failures.",
+                    "Remove `continueOnError: true` so failing tests fail the pipeline.",
+                )
+            for cln, cmd in scmds:
+                if (TEST_CMD_RE.search(cmd) or JS_TS_TEST_CMD_RE.search(cmd)) and MASKED_FAILURE_RE.search(cmd):
+                    add(
+                        "ci-masked-failure",
+                        "high",
+                        cln,
+                        f"Test command in `{job_name}` swallows failure with `|| true` / `; true`.",
+                        "Remove the failure mask so failing tests fail the pipeline.",
+                    )
+                if re.search(r"\bgo\s+test\b[^\n]*-count=1\b", cmd):
+                    add(
+                        "go-test-count-1",
+                        "high",
+                        cln,
+                        f"Job `{job_name}` passes `-count=1` to `go test`, busting the test result cache.",
+                        "Drop global `-count=1` so unchanged package test results can be cached.",
+                    )
+                if _AZURE_PLAYWRIGHT_RE.search(cmd) and not has_parallel and "--shard" not in cmd:
+                    add(
+                        "unsharded-playwright",
+                        "medium",
+                        cln,
+                        f"Job `{job_name}` runs `playwright test` without `parallel:` or `--shard`.",
+                        "Shard Playwright across parallel jobs with `strategy: parallel:` and `--shard`.",
+                    )
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Dockerfile Layer Order & BuildKit Cache Auditor
 # ---------------------------------------------------------------------------
@@ -3165,6 +3347,16 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
         scanned.append(rel)
         findings.extend(audit_bitbucket_pipelines(rel, bitbucket.read_text(encoding="utf-8", errors="ignore")))
 
+    # Azure Pipelines support
+    for az_name in ("azure-pipelines.yml", "azure-pipelines.yaml", ".azure-pipelines.yml", ".azure-pipelines.yaml"):
+        az_path = root / az_name
+        if az_path.is_file():
+            rel = az_path.relative_to(root).as_posix()
+            if include_files is not None and rel not in include_files:
+                continue
+            scanned.append(rel)
+            findings.extend(audit_azure_pipelines(rel, az_path.read_text(encoding="utf-8", errors="ignore")))
+
     # CircleCI support
     circleci_scanned: list[str] = []
     for cc_name in ("config.yml", "config.yaml"):
@@ -3255,6 +3447,8 @@ def format_report(data: dict[str, Any]) -> str:
 
 RULE_CATALOG: dict[str, tuple[str, str]] = {
     "asymmetric-os-xdist": ('high', 'pytest-xdist worker count does not match the CI runner matrix.'),
+    "azure-missing-cache": ('medium', 'Azure Pipelines job installs or builds dependencies without a Cache@2 task.'),
+    "azure-missing-timeout": ('low', 'Azure Pipelines test/build job omits timeoutInMinutes.'),
     "bitbucket-missing-cache": ('medium', 'Bitbucket Pipelines step installs dependencies or runs tests/builds without caches.'),
     "bitbucket-missing-max-time": ('low', 'Bitbucket Pipelines test/build step has no step or global max-time.'),
     "cargo-incremental-with-sccache": ('high', 'Cargo incremental compilation enabled alongside sccache.'),
