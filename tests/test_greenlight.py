@@ -3948,6 +3948,25 @@ class V220PackagingRemoteAndActionTests(unittest.TestCase):
             r'(?m)^greenlight_ci\s*=\s*"scripts"\s*$',
         )
 
+    def test_detect_stack_ignores_quoted_toml_metadata_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for quote in ('"', "'"):
+                with self.subTest(quote=quote):
+                    (root / "pyproject.toml").write_text(
+                        "[project]\n"
+                        'name = "demo"\n'
+                        f'{quote}description{quote} = "Docs for playwright"\n'
+                        f'{quote}keywords{quote} = ["pytest", "postgres"]\n'
+                        'dependencies = ["ruff"]\n',
+                        encoding="utf-8",
+                    )
+                    data = detect_stack.detect_repo(root)
+                    self.assertNotIn("playwright", data["stacks"])
+                    self.assertNotIn("pytest", data["runners"])
+                    self.assertNotIn("postgres", data["db_and_containers"])
+                    self.assertIn("ruff", data["runners"])
+
     def test_detect_stack_metadata_immunity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
