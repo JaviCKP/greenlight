@@ -6613,6 +6613,34 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
                 self.assertIn("cy.wait(", self._hook_context(path, line))
         self.assertEqual(self._hook_context(path, "\n".join(clean)), "")
 
+    def test_promise_and_timers_promises_sleeps(self) -> None:
+        path = "web/cart.test.ts"
+        sleeps = (
+            "await new Promise((resolve) => setTimeout(resolve, 1000));",
+            "await new Promise(r => setTimeout(r, 500));",
+            "import { setTimeout as sleep } from 'node:timers/promises';\nawait sleep(500);",
+            "import { setTimeout } from 'timers/promises';\nawait setTimeout(250);",
+            "const tp = require('node:timers/promises');\nawait tp.setTimeout(500);",
+        )
+        clean = (
+            "await new Promise(r => setTimeout(r, 0));",
+            "vi.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
+            "jest.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
+            "// await new Promise(r => setTimeout(r, 500));",
+            "const s = 'new Promise(r => setTimeout(r, 500))';",
+            "setTimeout(() => done(), 100);",
+        )
+        for text in sleeps:
+            with self.subTest(text=text):
+                findings, _ = audit_tests._audit_js_ts_file(path, text)
+                self.assertEqual([f.rule for f in findings], ["fixed-sleep"])
+                self.assertIn("promise setTimeout sleep", self._hook_context(path, text))
+        for text in clean:
+            with self.subTest(text=text):
+                findings, _ = audit_tests._audit_js_ts_file(path, text)
+                self.assertEqual(findings, [])
+                self.assertEqual(self._hook_context(path, text), "")
+
     def test_playwright_and_jest_skip_calls_ignore_comments_and_strings(self) -> None:
         calls = ("test.fixme", "test.fail", "xit", "xtest", "xdescribe")
         lines = [f"{call}('checkout', () => {{}});" for call in calls]
