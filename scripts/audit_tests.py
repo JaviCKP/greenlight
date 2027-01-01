@@ -245,6 +245,142 @@ def _safe_read(path: Path) -> str:
     except OSError:
         return ""
 
+_RUST_CFG_TEST_RE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:test\b|all\s*\([^)]*\btest\b)"
+)
+
+
+def _mask_rust(text: str) -> str:
+    """Blank Rust comments, strings, raw strings and char/byte literals.
+
+    Newlines and length are preserved, so offsets and line numbers in the
+    masked text match the original. Lifetimes ('a, 'static) stay as code.
+    Block comments nest, as they do in Rust.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+
+    def blank(a: int, b: int) -> None:
+        for j in range(a, min(b, n)):
+            if out[j] not in _LINE_BREAKS:
+                out[j] = " "
+
+    while i < n:
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j); i = j
+        elif two == "/*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text[j:j + 2] == "/*":
+                    depth += 1; j += 2
+                elif text[j:j + 2] == "*/":
+                    depth -= 1; j += 2
+                else:
+                    j += 1
+            blank(i, j); i = j
+        elif text[i] == '"' or (text[i] == "b" and text[i + 1:i + 2] == '"'
+                                and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
+            j = i + 2 if text[i] == "b" else i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                elif text[j] == '"':
+                    j += 1; break
+                else:
+                    j += 1
+            blank(i, j); i = j
+        else:
+            m = re.match(r"(?:b?r)(#+)\"", text[i:]) or re.match(r"(?:b?r)\"", text[i:])
+            prev_ok = not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))
+            if m and prev_ok:
+                hashes = m.group(1) if m.lastindex else ""
+                end = text.find('"' + hashes, i + m.end())
+                j = n if end < 0 else end + 1 + len(hashes)
+                blank(i, j); i = j
+            elif text[i] == "'" or (text[i] == "b" and text[i + 1:i + 2] == "'"):
+                # Char/byte literal ('{', '\\n', b'x') vs lifetime ('a, 'static):
+                # a literal closes with a quote after one char or an escape.
+                start = i + 1 if text[i] == "b" else i
+                m2 = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'", text[start:])
+                if m2:
+                    blank(i, start + m2.end()); i = start + m2.end()
+                else:
+                    i += 1
+            else:
+                i += 1
+    return "".join(out)
+
+
+def extract_rust_cfg_test_spans(text: str) -> list[tuple[int, str]]:
+    """(1-based start line, span text) for each #[cfg(test)] mod/fn block.
+
+    Compound #[cfg(all(test, ...))] counts. The span runs from the attribute
+    to the brace-balanced end of the item it annotates; a `mod x;` without a
+    body has no span. Spans nested inside another span are not repeated.
+    """
+    masked = _mask_rust(text)
+    spans: list[tuple[int, str]] = []
+    covered_until = -1
+    for m in _RUST_CFG_TEST_RE.finditer(masked):
+        if m.start() < covered_until:
+            continue
+        # End of the attribute, then the item: skip further attributes and
+        # visibility/async/unsafe qualifiers up to mod/fn and its body brace.
+        depth, j = 0, m.start()
+        while j < len(masked):
+            if masked[j] == "[":
+                depth += 1
+            elif masked[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    j += 1; break
+            j += 1
+        item = re.compile(
+            r"(?:\s|#\s*\[[^\]]*\]|\b(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+\w+)?)\b)*"
+            r"\b(?:mod|fn)\b[^;{]*"
+        ).match(masked, j)
+        if not item or item.end() >= len(masked) or masked[item.end()] != "{":
+            continue
+        depth, k = 0, item.end()
+        while k < len(masked):
+            if masked[k] == "{":
+                depth += 1
+            elif masked[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    k += 1; break
+            k += 1
+        covered_until = k
+        spans.append((text.count("\n", 0, m.start()) + 1, text[m.start():k]))
+    return spans
+
+
+def rust_cfg_test_masked(text: str) -> str | None:
+    """The file with everything outside #[cfg(test)] spans blanked.
+
+    Line numbers match the original. None when there is no span.
+    """
+    masked = _mask_rust(text)
+    spans = extract_rust_cfg_test_spans(text)
+    if not spans:
+        return None
+    keep = [False] * len(text)
+    # Re-derive offsets: spans come in order, search each from the last end.
+    pos = 0
+    for _, span in spans:
+        start = text.find(span, pos)
+        if start < 0:
+            continue
+        for j in range(start, start + len(span)):
+            keep[j] = True
+        pos = start + len(span)
+    return "".join(
+        ch if keep[i] or ch in _LINE_BREAKS else " " for i, ch in enumerate(text)
+    )
+
 
 def _strip_c_style_comments(
     text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False, dart: bool = False, ruby: bool = False
@@ -1081,6 +1217,10 @@ def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
 
 
 def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
+    if "tests" not in Path(rel_path).parts[:-1]:
+        masked = rust_cfg_test_masked(text)
+        if masked is not None:
+            text = masked
     cleaned = _strip_c_style_comments(text)
     findings = _audit_fixed_sleeps(
         rel_path, text, RUST_SLEEP_RE, "Fixed wait in a Rust test (`thread::sleep` or `tokio::time::sleep`).",
@@ -1286,6 +1426,8 @@ def _collect_test_files(target: Path, include_files: set[str] | None = None) -> 
     if target.is_file():
         root = target.parent.resolve()
         stack = classify_test_file(target.resolve(), root)
+        if stack is None and target.suffix == ".rs" and extract_rust_cfg_test_spans(_safe_read(target)):
+            stack = "rust"
         if stack is None or (include_files is not None and target.name not in include_files):
             return root, []
         return root, [(target.resolve(), stack)]
@@ -1300,6 +1442,9 @@ def _collect_test_files(target: Path, include_files: set[str] | None = None) -> 
             if include_files is not None and fpath.relative_to(root).as_posix() not in include_files:
                 continue
             stack = classify_test_file(fpath, root)
+            if stack is None and fname.endswith(".rs"):
+                if extract_rust_cfg_test_spans(_safe_read(fpath)):
+                    stack = "rust"
             if stack is not None:
                 collected.append((fpath, stack))
     return root, collected

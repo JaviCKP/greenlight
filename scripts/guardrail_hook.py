@@ -1219,6 +1219,31 @@ def _analyze_file_edits(
             add_hit("modified snapshot")
         return hits
 
+    # Inline Rust tests: src/**/*.rs is only a test file inside #[cfg(test)]
+    # spans. Edits that touch no span (production code) stay silent; snippets
+    # are masked to their spans when they carry the attribute, and otherwise
+    # matched against the spans of the full file.
+    if kind == "test" and file_path.lower().endswith(".rs") and "tests" not in Path(file_path.replace("\\", "/")).parts[:-1]:
+        audit = _audit_tests()
+        span_text = ""
+        if full_text:
+            span_text = "\n".join(span for _, span in audit.extract_rust_cfg_test_spans(full_text))
+        gated: list[tuple[str, str]] = []
+        for old_s, new_s in pairs:
+            masked_old = audit.rust_cfg_test_masked(old_s)
+            masked_new = audit.rust_cfg_test_masked(new_s)
+            if masked_old is not None or masked_new is not None:
+                gated.append((masked_old or "", masked_new or ""))
+            elif span_text and (new_s.strip() and new_s.strip() in span_text
+                                or old_s.strip() and (old_s.strip() in span_text
+                                or "#[test" in old_s or "assert" in old_s)):
+                gated.append((old_s, new_s))
+            elif not span_text and ("#[cfg(test)]" in old_s or "#[cfg(test)]" in new_s):
+                gated.append((old_s, new_s))
+        if not gated:
+            return hits
+        pairs = gated
+
     # 1. Test files
     if kind == "test":
         lang = _lang_for_test_file(file_path)
@@ -1614,6 +1639,8 @@ def _check_bash_details(
         parsed_diffs = _parse_unified_diff(diff_text)
         for rel_path in modified_paths:
             kind = classify_file(rel_path)
+            if kind is None and rel_path.lower().endswith(".rs"):
+                kind = "test"  # inline #[cfg(test)]; gated in _analyze_file_edits
             if kind is None:
                 continue
             old_s, new_s = parsed_diffs.get(rel_path, ("", ""))
@@ -1679,10 +1706,14 @@ def _evaluate_payload(payload: dict[str, Any]) -> tuple[str, str, list[str]] | N
         return None
 
     kind = classify_file(file_path)
+    pairs = _extract_edit_pairs(tool_name, tool_input)
+    if kind is None and file_path.lower().endswith(".rs"):
+        # Inline #[cfg(test)] tests in src/**/*.rs; _analyze_file_edits gates
+        # production-only edits back to silence.
+        kind = "test"
     if kind is None:
         return None
 
-    pairs = _extract_edit_pairs(tool_name, tool_input)
     if not pairs:
         return None
 
