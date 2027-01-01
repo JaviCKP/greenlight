@@ -556,6 +556,7 @@ def analyze_history(
     snapshot: dict[str, Any],
     *,
     repo_root: Path | None = None,
+    ci_audit: dict[str, Any] | None = None,
     workflow_filter: str | None = None,
 ) -> dict[str, Any]:
     """Analyze a GitHub Actions runs+jobs snapshot isolated to a single workflow."""
@@ -822,6 +823,7 @@ def analyze_history(
 
     opportunities = _build_impact_ranked_opportunities(
         repo_root=repo_root,
+        ci_audit=ci_audit,
         workflow_filter=selected_wf,
         runs_count=max(1, len(runs)),
         wall_p50_s=_percentile(run_wall_s, 50),
@@ -886,6 +888,7 @@ def _lookup_job_stat(job_id: str, job_stats: dict[str, dict[str, Any]]) -> dict[
 def _build_impact_ranked_opportunities(
     *,
     repo_root: Path | None,
+    ci_audit: dict[str, Any] | None = None,
     workflow_filter: str | None = None,
     runs_count: int,
     wall_p50_s: float = 0.0,
@@ -954,7 +957,9 @@ def _build_impact_ranked_opportunities(
 
     # 4. Static audit_ci.py findings — explicitly marked `heuristic_estimate` unless backed by exact step/dep duration!
     if repo_root is not None and repo_root.is_dir():
-        ci_audit = audit_ci.audit_repo(repo_root)
+        # The combined command already applied its rule filters, file scope and baseline.
+        if ci_audit is None:
+            ci_audit = audit_ci.audit_repo(repo_root)
         for f in ci_audit.get("findings", []):
             if workflow_filter and Path(f["file"]).name.lower() != Path(workflow_filter).name.lower():
                 continue

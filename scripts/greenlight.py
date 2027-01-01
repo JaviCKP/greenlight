@@ -497,7 +497,7 @@ def run_audit(
     if history_json is not None:
         snap = json.loads(history_json.read_text(encoding="utf-8"))
         history_data = ci_history.analyze_history(
-            snap, repo_root=root, workflow_filter=workflow
+            snap, repo_root=root, workflow_filter=workflow, ci_audit=ci_data
         )
     elif with_history:
         gh_repo = repo or ci_history.detect_github_repo(root)
@@ -507,7 +507,7 @@ def run_audit(
                     gh_repo, workflow=workflow, limit=max(1, limit)
                 )
                 history_data = ci_history.analyze_history(
-                    snap, repo_root=root, workflow_filter=workflow
+                    snap, repo_root=root, workflow_filter=workflow, ci_audit=ci_data
                 )
             except Exception as exc:
                 history_error = str(exc)
