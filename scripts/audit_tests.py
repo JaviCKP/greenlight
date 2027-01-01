@@ -82,6 +82,18 @@ REGISTRY_IDENT_RE = re.compile(
 # Only a numeric first argument is a delay. Cypress also accepts aliases and arrays.
 JS_CYPRESS_WAIT_RE = re.compile(r"\bcy\.wait\s*\(\s*[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?\s*[,)]")
 JS_FIXED_SLEEP_RE = re.compile(r"\b(?:waitForTimeout|wait_for_timeout)\s*\(|" + JS_CYPRESS_WAIT_RE.pattern)
+# Promise-wrapped and timers/promises fixed sleeps. Only a positive numeric
+# literal delay counts; setTimeout(r, 0) is a macrotask yield, not a sleep.
+JS_PROMISE_SLEEP_RE = re.compile(
+    r"\bnew\s+Promise\s*\([^;]{0,300}?\bsetTimeout\s*\(\s*[\w$]+\s*,\s*[1-9][\d_]*\s*[,)]",
+    re.S,
+)
+JS_TIMERS_PROMISES_IMPORT_RE = re.compile(
+    r"(?:from\s*['\"](?:node:)?timers/promises['\"]|require\s*\(\s*['\"](?:node:)?timers/promises['\"]\s*\))"
+)
+JS_FAKE_TIMERS_RE = re.compile(
+    r"\b(?:vi|jest|sinon)\.useFakeTimers\s*\(|\buseFakeTimers\s*\(|\bmock\.timers\.enable\s*\("
+)
 JS_BROWSER_LAUNCH_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 JS_VITEST_MOCK_RE = re.compile(
     r"\b(?:vi\.(?:mock|doMock|resetModules|stubEnv|stubGlobal)|jest\.mock)\s*\("
@@ -449,6 +461,43 @@ def js_option_markers(code_line: str, pattern: re.Pattern[str]) -> int:
     """Options objects matching ``pattern`` after a test/it/describe/suite call on this line."""
     call = JS_TEST_CALL_RE.search(code_line)
     return len(pattern.findall(code_line, call.end())) if call else 0
+
+
+def js_promise_sleep_offsets(text: str) -> list[int]:
+    """Offsets of promise/timers-promises fixed sleeps in JS/TS test code.
+
+    Covers `new Promise(r => setTimeout(r, N))` and `timers/promises`
+    `setTimeout(N)` (direct, aliased, or namespaced), positive literal
+    delays only. Files that activate fake timers are exempt, and matches
+    inside comments or strings never count.
+    """
+    cleaned = _strip_c_style_comments(text)
+    if JS_FAKE_TIMERS_RE.search(cleaned):
+        return []
+    code = _strip_c_style_comments(text, blank_strings=True)
+    offsets = [m.start() for m in JS_PROMISE_SLEEP_RE.finditer(code)]
+
+    if JS_TIMERS_PROMISES_IMPORT_RE.search(cleaned):
+        names = {"setTimeout"}
+        for m in re.finditer(
+            r"\{([^}]*)\}\s*from\s*['\"](?:node:)?timers/promises['\"]", cleaned
+        ):
+            for part in m.group(1).split(","):
+                alias = re.match(r"\s*setTimeout\s+as\s+([\w$]+)\s*$", part)
+                if alias:
+                    names.add(alias.group(1))
+        for name in names:
+            for m in re.finditer(
+                rf"(?<![\w$.]){re.escape(name)}\s*\(\s*[1-9][\d_]*\s*[,)]", code
+            ):
+                # The Promise form already counted its setTimeout(r, N).
+                if not any(abs(m.start() - o) < 400 and o <= m.start() for o in offsets):
+                    offsets.append(m.start())
+        for m in re.finditer(
+            r"\b[\w$]+(?:\.promises)?\.setTimeout\s*\(\s*[1-9][\d_]*\s*[,)]", code
+        ):
+            offsets.append(m.start())
+    return sorted(offsets)
 
 
 def _attr_chain(node: ast.AST) -> list[str]:
@@ -995,6 +1044,18 @@ def _audit_js_ts_file(
                     fix="Remove `.only` / `{ only: true }` so the full test suite runs in CI.",
                 )
             )
+
+    for offset in js_promise_sleep_offsets(text):
+        findings.append(
+            Finding(
+                rule="fixed-sleep",
+                severity="high",
+                file=rel_path,
+                line=text.count("\n", 0, offset) + 1,
+                message="Fixed promise sleep (`new Promise` + `setTimeout` / `timers/promises` `setTimeout`) detected.",
+                fix="Poll a condition (`vi.waitFor` / `waitFor`), await the event itself, or use fake timers (`vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync(...)`).",
+            )
+        )
 
     return findings, uses_mocks
 
