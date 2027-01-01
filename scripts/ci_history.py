@@ -1059,7 +1059,19 @@ def parse_junit_xml_text(xml_text: str | bytes) -> dict[str, float]:
     try:
         root = ET.fromstring(xml_text)
     except (ET.ParseError, LookupError, ValueError):
-        return durations
+        if isinstance(xml_text, str):
+            return durations
+        # Expat cannot decode some multibyte encodings supported by Python.
+        declaration = re.match(
+            br"""<\?xml\s+[^>]*?\bencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""",
+            xml_text.removeprefix(b"\xef\xbb\xbf"),
+        )
+        encoding = declaration.group(1).decode("ascii") if declaration else "utf-8-sig"
+        try:
+            root = ET.fromstring(xml_text.decode(encoding, errors="replace"))
+        except (ET.ParseError, LookupError, ValueError):
+            print("Warning: skipping unreadable JUnit XML report", file=sys.stderr)
+            return durations
 
     # ElementTree expands both default and prefixed namespaces to {uri}tag.
     namespace = root.tag[:root.tag.rfind("}") + 1]

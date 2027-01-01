@@ -3783,6 +3783,28 @@ jobs:
             ci_history.generate_durations_from_paths([report], output=output)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_a.py::test_a": 2.5})
 
+    def test_junit_invalid_byte_in_output_keeps_timing(self) -> None:
+        report = (
+            b'<testsuite><testcase file="a.py" name="test_a" time="2">'
+            b'<system-out>log: \xff</system-out></testcase></testsuite>'
+        )
+        self.assertEqual(ci_history.parse_junit_xml_text(report), {"a.py::test_a": 2.0})
+
+    def test_junit_multibyte_declaration_keeps_name(self) -> None:
+        for encoding in ("shift_jis", "gbk"):
+            with self.subTest(encoding=encoding):
+                report = (
+                    f'<?xml version="1.0" encoding="{encoding}"?>'
+                    '<testsuite><testcase file="a.py" name="test_日本" time="3"/></testsuite>'
+                ).encode(encoding)
+                self.assertEqual(ci_history.parse_junit_xml_text(report), {"a.py::test_日本": 3.0})
+
+    def test_junit_unknown_encoding_warns_and_skips_report(self) -> None:
+        report = b'<?xml version="1.0" encoding="unknown-codec"?><testsuite/>'
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ci_history.parse_junit_xml_text(report), {})
+        self.assertIn("skipping unreadable JUnit XML", err.getvalue())
+
     def test_junit_declared_encoding_keeps_distinct_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.xml"
