@@ -5544,6 +5544,28 @@ jobs:
 
 
 class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
+    def test_node_test_workflow_without_package_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = root / ".github" / "workflows" / "ci.yml"
+            workflow.parent.mkdir(parents=True)
+            (root / "check.test.mjs").write_text(
+                'import assert from "node:assert/strict";\nassert.equal(1 + 1, 2);\n',
+                encoding="utf-8",
+            )
+            steps = "jobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "
+            workflow.write_text(steps + "node check.test.mjs\n", encoding="utf-8")
+            self.assertNotIn("typescript-js", detect_stack.detect_repo(root)["stacks"])
+
+            workflow.write_text(steps + "node --test\n", encoding="utf-8")
+            data = detect_stack.detect_repo(root)
+            self.assertIn("node_test", data["runners"])
+            self.assertIn("typescript-js", data["stacks"])
+            self.assertEqual(
+                data["baseline_commands"]["typescript-js"]["baseline"],
+                "node --test --test-reporter=spec",
+            )
+
     def test_detect_stack_node_test_via_package_json_imports_and_workflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Detected via package.json scripts ("node --test")
