@@ -45,7 +45,7 @@ python <plugin_root>/scripts/greenlight.py .
 | **TS / JS (Vitest / Bun)** | `vitest run --reporter=verbose` | `vitest run --cpu-prof` / inspect `vi.mock` & barrels | `vitest run --changed=origin/main` / `turbo run test --affected` / `nx affected -t test` |
 | **Node (`node --test`)** | `node --test --test-reporter=spec` | `node --cpu-prof --test <slow_file>` / `--test-concurrency` | `node --test <changed_files>` + duration-balanced sharding |
 | **Playwright E2E** | `playwright test --reporter=list` or `pytest -m web --durations=20` | `--trace=on` / inspect browser launches, worker slots, sleeps | `playwright test --only-changed=origin/main` |
-| **Go (`go test`)** | `gotestsum --format testname -- -v ./...` or `go test -json ./...` | `go test -cpuprofile=cpu.out -memprofile=mem.out ./pkg/...` | `go test ./...` (drop `-count=1` to keep `GOCACHE`) |
+| **Go (`go test`)** | `gotestsum --format testname -- -v ./...` or `go test -json ./...` | `go test -cpuprofile=cpu.out -memprofile=mem.out <slow_package>` | `go test ./...` (drop `-count=1` to keep `GOCACHE`) |
 | **Rust (`cargo-nextest`)** | `cargo nextest run --status-level=slow` | `cargo build --tests --timings` | `cargo nextest run -E 'rdeps(package(<crate>))'` |
 
 ### 1C. Inspect ALL 5 Layers in One Shot
