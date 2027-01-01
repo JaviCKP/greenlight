@@ -3566,6 +3566,20 @@ jobs:
             self.assertIn("ci_history", gl_data)
             self.assertGreater(gl_data["scorecard"]["est_minutes_saved_per_pr"], 0)
 
+    def test_junit_without_file_keeps_nested_pytest_classes(self) -> None:
+        durations = ci_history.parse_junit_xml_text("""<testsuite>
+  <testcase classname="tests.test_cart.TestCart.TestTotals" name="test_price" time="3"/>
+  <testcase classname="cart_test.TestCart.TestTax.TestRates" name="test_rate[eu]" time="4"/>
+  <testcase classname="tests.TestHelpers.test_cart.TestCart" name="test_add" time="5"/>
+  <testcase classname="demo.TestHelpers.Cart" name="total" time="6"/>
+</testsuite>""")
+        self.assertEqual(durations, {
+            "tests/test_cart.py::TestCart::TestTotals::test_price": 3,
+            "cart_test.py::TestCart::TestTax::TestRates::test_rate[eu]": 4,
+            "tests/TestHelpers/test_cart.py::TestCart::test_add": 5,
+            "demo/TestHelpers.py::Cart::total": 6,
+        })
+
     def test_junit_file_keeps_pytest_classes_in_shard_durations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "junit.xml"
