@@ -1298,7 +1298,8 @@ def _analyze_file_edits(
         for old_s, new_s in pairs:
             if js is not None and ("setTimeout" in new_s or "timers/promises" in new_s):
                 context = full_text if full_text is not None else new_s
-                if not js.JS_FAKE_TIMERS_RE.search(context):
+                code = js._strip_c_style_comments(context, blank_strings=True)
+                if not js.JS_FAKE_TIMERS_RE.search(code):
                     if len(js.js_promise_sleep_offsets(new_s)) > len(js.js_promise_sleep_offsets(old_s)):
                         add_hit("promise setTimeout sleep")
             if js is not None and "cy.wait" in new_s:

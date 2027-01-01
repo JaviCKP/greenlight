@@ -611,10 +611,10 @@ def js_promise_sleep_offsets(text: str) -> list[int]:
     delays only. Files that activate fake timers are exempt, and matches
     inside comments or strings never count.
     """
-    cleaned = _strip_c_style_comments(text)
-    if JS_FAKE_TIMERS_RE.search(cleaned):
-        return []
     code = _strip_c_style_comments(text, blank_strings=True)
+    if JS_FAKE_TIMERS_RE.search(code):
+        return []
+    cleaned = _strip_c_style_comments(text)
     offsets = [m.start() for m in JS_PROMISE_SLEEP_RE.finditer(code)]
 
     if JS_TIMERS_PROMISES_IMPORT_RE.search(cleaned):
