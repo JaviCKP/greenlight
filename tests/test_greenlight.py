@@ -1017,7 +1017,57 @@ jobs:
                 )
 
 
+# Test file, a real check, and the assertions that can never fail.
+VACUOUS_CASES = (
+    ("test_cart.py", "assert result is True", ("assert True", "self.assertTrue(True)")),
+    ("cart.test.ts", "expect(result).toBe(true)", (
+        "expect(true).toBe(true)", "expect(true).toEqual(true)", "expect(true).toBeTruthy()",
+    )),
+    ("cart.spec.js", "assert.ok(result)", ("assert.ok(true)", "assert(true)")),
+    ("cart_test.go", "assert.True(t, ok)", ("assert.True(t, true)", "require.True(t, true)")),
+    ("cart.rs", "assert!(ok)", ("assert!(true)", "debug_assert!(true)")),
+    ("CartTest.java", "assertTrue(value)", ("Assertions.assertTrue(true)",)),
+    ("CartTest.kt", "assertTrue(true && ok)", ("assertTrue(true)",)),
+    ("CartTests.cs", "Assert.True(result)", ("Assert.True(true)", "Assert.IsTrue(true)")),
+    ("cart_test.cpp", "ASSERT_TRUE(ok)", ("EXPECT_TRUE(true)", "ASSERT_TRUE(true)")),
+    ("CartTest.php", "$this->assertTrue($ok)", (
+        "$this->assertTrue(true)", "self::assertTrue(true)", "expect(true)->toBeTrue()",
+    )),
+)
+
+
+def assertion_examples(name: str, real: str, calls: tuple[str, ...]) -> str:
+    """Real code plus the examples in a comment and a string."""
+    comment = "#" if name.endswith(".py") else "//"
+    examples = "; ".join(calls)
+    return f'{comment} {examples}\n"{examples}"\n{real}\n'
+
+
 class AuditTestsSuiteTests(unittest.TestCase):
+    def test_vacuous_assertions_only_in_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            expected = []
+            for name, real, calls in VACUOUS_CASES:
+                code = assertion_examples(name, real, calls) + "\n".join(calls)
+                (root / "tests" / name).write_text(code, encoding="utf-8")
+                expected.extend((name, i, "medium") for i in range(4, 4 + len(calls)))
+            findings = audit_tests.audit_tests(root)["findings"]
+            self.assertCountEqual(
+                [(Path(f["file"]).name, f["line"], f["severity"])
+                 for f in findings if f["rule"] == "vacuous-assertion"],
+                expected,
+            )
+
+    def test_vacuous_python_checks_in_complete_and_incomplete_source(self) -> None:
+        path = Path("test_cart.py")
+        source = 'assert 1\nassert True and ok\n"assert True"\nassert True\nself.assertTrue(True)\n'
+        for suffix in ("", "def incomplete("):
+            with self.subTest(suffix=suffix):
+                findings = audit_tests._audit_python_file(path.name, path, source + suffix)
+                self.assertEqual([f.line for f in findings if f.rule == "vacuous-assertion"], [4, 5])
+
     def test_fixed_sleep_go_and_rust_only_active_calls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1318,6 +1368,25 @@ class AuditTestsSuiteTests(unittest.TestCase):
 
 
 class GuardrailHookTests(unittest.TestCase):
+    def test_vacuous_assertions_only_when_added(self) -> None:
+        def edit(name: str, old: str, new: str) -> str | None:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "tests/" + name, "old_string": old, "new_string": new},
+            })
+
+        for name, real, calls in VACUOUS_CASES:
+            clean = assertion_examples(name, real, calls)
+            with self.subTest(name=name):
+                self.assertIsNone(edit(name, "", clean))
+                for call in calls:
+                    expected = call.removeprefix("Assertions.").removeprefix("$this").removeprefix("self::")
+                    self.assertIn(expected, edit(name, clean, clean + call) or "")
+                    self.assertIsNone(edit(name, call, call + "\n" + real), call)
+        self.assertIsNone(edit("test_cart.py", "", "assert(true)"))
+        self.assertIsNone(edit("cart.test.ts", "", "/*\nassert.ok(true)\n*/"))
+        self.assertIsNone(edit("cart_test.go", "", "var example = `example\nassert.True(t, true)\n`"))
+
     def test_warns_on_newly_introduced_sleeps_and_skips(self) -> None:
         cases = [
             ("Edit", "tests/test_api.py", "time.sleep(0.5)", "time.sleep("),

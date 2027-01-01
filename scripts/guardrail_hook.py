@@ -53,7 +53,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 def _audit_tests() -> Any:
-    """Load shared test helpers on the first JS/TS, C#, C++, Dart, PHP or Elixir test edit."""
+    """Load the shared test helpers on the first test edit."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import audit_tests
@@ -225,10 +225,7 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # XCTest / Swift Testing skips
     ("XCTSkip(", re.compile(r"\bXCTSkip(?:Unless|If)?\s*\(")),
     ("@Test(.disabled", re.compile(r"@Test\s*\([^)]*\.disabled\b")),
-    # Vacuous assertions & early bare return in tests
-    ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
-    ("assert.ok(true)", re.compile(r"\bassert(?:\.ok)?\s*\(\s*true\s*\)")),
-    ("expect(true).toBe(true)", re.compile(r"\bexpect\s*\(\s*true\s*\)\s*\.\s*toBe\s*\(\s*true\s*\)")),
+    # Vacuous assertions use audit_tests.VACUOUS_ASSERTION_RE on whole snippets below.
     ("early return in test", re.compile(r"^\s*return(?:\s+None)?\s*;?\s*$")),
 )
 # JS/TS-only markers checked through audit_tests' shared helpers: an options object only
@@ -1238,8 +1235,9 @@ def _analyze_file_edits(
         old_strict = new_strict = 0
         old_tests = new_tests = 0
         has_old_context = False
-        js = _audit_tests() if lang == "js" else None
-        c_family = _audit_tests() if lang in {"cs", "cpp", "php", "rb", "scala", "swift"} else None
+        audit = _audit_tests()
+        js = audit if lang == "js" else None
+        c_family = audit if lang in {"cs", "cpp", "php", "rb", "scala", "swift"} else None
         if lang == "elixir":
             exunit = _audit_tests()
             skip_re, sleep_re = exunit.EXUNIT_SKIP_RE, exunit.EXUNIT_SLEEP_RE
@@ -1302,12 +1300,18 @@ def _analyze_file_edits(
                     add_hit(wait)
                 if lang == "rb" and Counter(c_family.RUBY_ONLY_RE.findall(new_s)) - Counter(c_family.RUBY_ONLY_RE.findall(old_s)):
                     add_hit("Ruby focused test")
+            old_code, new_code = old_s, new_s
             if lang == "py":
-                python = _audit_tests()
-                added = _added_lines(python._python_code(old_s), python._python_code(new_s))
-            else:
-                added = _added_lines(old_s, new_s)
-            for raw in added:
+                old_code, new_code = audit._python_code(old_s), audit._python_code(new_s)
+            # A comment or string can start on a different line. Compare whole
+            # snippets before diffing lines, reusing the blanked code above.
+            if lang in audit.VACUOUS_ASSERTION_RE:
+                cleaned = lang == "py" or c_family is not None
+                before = audit.vacuous_assertions(old_code, lang, cleaned=cleaned)
+                after = audit.vacuous_assertions(new_code, lang, cleaned=cleaned)
+                for call in Counter(c for _, c in after) - Counter(c for _, c in before):
+                    add_hit(call)
+            for raw in _added_lines(old_code, new_code):
                 code = _strip_comment(raw, is_hash)
                 if not code:
                     continue

@@ -189,6 +189,22 @@ PY_FALLBACK_SKIP_RE = re.compile(
     r"|\.skipTest\s*\(|\braise\s+(?:\w+\.)*SkipTest\b"
 )
 
+# Shared with the edit hook. Keep these language-specific: assert(true) in
+# Python, for example, checks a variable rather than the boolean literal.
+VACUOUS_ASSERTION_RE = {
+    "py": re.compile(r"(?m)^[ \t]*assert[ \t]+True[ \t]*(?=$|[,;])|\bself\.assertTrue\s*\(\s*True\s*\)"),
+    "js": re.compile(
+        r"\bexpect\s*\(\s*true\s*\)\s*\.\s*(?:to(?:Be|Equal)\s*\(\s*true\s*\)|toBeTruthy\s*\(\s*\))"
+        r"|\bassert(?:\.ok)?\s*\(\s*true\s*\)"
+    ),
+    "go": re.compile(r"\b(?:assert|require)\.True\s*\(\s*t\s*,\s*true\s*\)"),
+    "rs": re.compile(r"\b(?:debug_)?assert!\s*\(\s*true\s*\)"),
+    "java": re.compile(r"\bassertTrue\s*\(\s*true\s*\)"),
+    "cs": re.compile(r"\bAssert\.(?:Is)?True\s*\(\s*true\s*\)"),
+    "cpp": re.compile(r"\b(?:EXPECT|ASSERT)_TRUE\s*\(\s*true\s*\)"),
+    "php": re.compile(r"(?:->|::)assertTrue\s*\(\s*true\s*\)|\bexpect\s*\(\s*true\s*\)\s*->toBeTrue\s*\(\s*\)"),
+}
+
 
 @dataclass
 class Finding:
@@ -198,6 +214,14 @@ class Finding:
     line: int
     message: str
     fix: str
+
+
+def _vacuous_assertion(rel_path: str, line: int) -> Finding:
+    return Finding(
+        "vacuous-assertion", "medium", rel_path, line,
+        "This assertion checks a literal true value and always passes.",
+        "Assert the result of the operation or an observable side effect.",
+    )
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
@@ -600,6 +624,8 @@ class _PythonTestVisitor(ast.NodeVisitor):
 
     def visit_Assert(self, node: ast.Assert) -> None:
         test = node.test
+        if isinstance(test, ast.Constant) and test.value is True:
+            self.findings.append(_vacuous_assertion(self.rel_path, node.lineno))
         if (
             isinstance(test, ast.Compare)
             and len(test.ops) == 1
@@ -635,6 +661,9 @@ class _PythonTestVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         chain = _attr_chain(node.func)
+        if (chain == ["self", "assertTrue"] and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value is True):
+            self.findings.append(_vacuous_assertion(self.rel_path, node.lineno))
 
         # 1. Fixed sleeps
         if chain in (["time", "sleep"], ["asyncio", "sleep"]) or (
@@ -794,6 +823,28 @@ def _python_code(text: str) -> str:
     return "\n".join(lines)
 
 
+def vacuous_assertions(text: str, lang: str, *, cleaned: bool = False) -> list[tuple[int, str]]:
+    """Return line numbers and calls, blanking strings and comments before matching."""
+    pattern = VACUOUS_ASSERTION_RE.get(lang)
+    if not pattern or ("True" if lang == "py" else "true") not in text:
+        return []
+    if not cleaned:
+        text = _python_code(text) if lang == "py" else _strip_c_style_comments(
+            text, blank_strings=True, cpp=lang == "cpp", php=lang == "php"
+        )
+    matches = []
+    line, offset = 1, 0
+    for match in pattern.finditer(text):
+        line += text.count("\n", offset, match.start())
+        offset = match.start()
+        matches.append((line, " ".join(match.group().split())))
+    return matches
+
+
+def _audit_vacuous(rel_path: str, text: str, lang: str, *, cleaned: bool = False) -> list[Finding]:
+    return [_vacuous_assertion(rel_path, line) for line, _ in vacuous_assertions(text, lang, cleaned=cleaned)]
+
+
 def _audit_python_file(rel_path: str, path: Path, text: str) -> list[Finding]:
     is_conftest = path.name == "conftest.py"
     lines = text.splitlines()
@@ -816,6 +867,8 @@ def _audit_python_fallback(
         if not stripped or stripped.startswith("#"):
             continue
         code = stripped.split("#", 1)[0]
+        if VACUOUS_ASSERTION_RE["py"].search(code):
+            findings.append(_vacuous_assertion(rel_path, idx))
         if PY_FALLBACK_SLEEP_RE.search(code):
             findings.append(
                 Finding(
@@ -869,7 +922,7 @@ def _audit_js_ts_file(
     """Return (findings, uses_module_mocks)."""
     cleaned = _strip_c_style_comments(text)
     uses_mocks = bool(JS_VITEST_MOCK_RE.search(cleaned))
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, text, "js")
     focus_names = js_focus_names(cleaned, precleaned=True)
     # A template literal can contain a whole example test. Keep the line-based
     # fallback for a stray backtick in a regex, which could hide later calls.
@@ -966,6 +1019,7 @@ def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
         rel_path, text, GO_SLEEP_RE, "Fixed wait in a Go test (`time.Sleep`).",
         "Wait on a channel, use require.Eventually for a condition, or inject a controllable clock.",
     )
+    findings.extend(_audit_vacuous(rel_path, text, "go"))
     has_parallel = False
     first_setenv_line: int | None = None
 
@@ -1005,7 +1059,7 @@ def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
 
 def _audit_c_family_file(rel_path: str, text: str, stack: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, cpp=stack == "cpp")
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, cleaned, "cpp" if stack == "cpp" else "cs", cleaned=True)
     rules = (
         (
             CSHARP_SLEEP_RE, "fixed-sleep", "high", "Fixed wait in a C# test.",
@@ -1038,7 +1092,7 @@ def _audit_c_family_file(rel_path: str, text: str, stack: str) -> list[Finding]:
 
 def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text)
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, text, "java")
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
@@ -1086,6 +1140,7 @@ def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
         rel_path, text, RUST_SLEEP_RE, "Fixed wait in a Rust test (`thread::sleep` or `tokio::time::sleep`).",
         "Use channels or condition-based waiting; for Tokio timer tests use a paused clock and advance it explicitly.",
     )
+    findings.extend(_audit_vacuous(rel_path, text, "rs"))
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
@@ -1178,7 +1233,7 @@ def _audit_elixir_file(rel_path: str, text: str) -> list[Finding]:
 
 def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, php=True)
-    findings: list[Finding] = []
+    findings = _audit_vacuous(rel_path, cleaned, "php", cleaned=True)
     rules = (
         (
             PHP_SLEEP_RE, "fixed-sleep", "high",
@@ -1516,6 +1571,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "skipped-test": ('info', 'Skipped or xfailed test left in the suite.'),
     "spring-dirties-context": ('high', '@DirtiesContext reloads the Spring context between tests.'),
     "uncached-yaml-load": ('medium', 'yaml.safe_load executed inside a loop in a test file.'),
+    "vacuous-assertion": ('medium', 'Assertion checks a literal true value and always passes.'),
 }
 
 def main(argv: list[str] | None = None) -> int:
