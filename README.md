@@ -1,27 +1,30 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="greenlight: a CI pipeline going from 48 minutes to 7 minutes" width="100%">
-</p>
-
-<p align="center">
   <a href="https://github.com/JaviCKP/greenlight/actions/workflows/ci.yml"><img src="https://github.com/JaviCKP/greenlight/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://pypi.org/project/greenlight-ci/"><img src="https://img.shields.io/pypi/v/greenlight-ci?style=flat-square&color=10b981&label=pypi%20%7C%20uvx" alt="PyPI greenlight-ci"></a>
+  <a href="https://github.com/marketplace/actions/greenlight-ci-speed-test-integrity-gate"><img src="https://img.shields.io/badge/marketplace-JaviCKP%2Fgreenlight%40v3-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="GitHub Marketplace Action"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B%20%C2%B7%200%20deps-0f172a?style=flat-square" alt="Python 3.10+ · 0 deps">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0f172a?style=flat-square" alt="MIT license"></a>
 </p>
 
-greenlight (`greenlight-ci`) is a zero-dependency CI critical-path profiler,
-test-suite speed auditor, and real-time anti-cheat test guardrail. Run it as an
-instant CLI (`uvx greenlight-ci`), a 3-line GitHub Action
-(`JaviCKP/greenlight@v3`), or an agent plugin for Claude Code, Cursor, Codex,
-OpenCode, Windsurf, Copilot and Antigravity.
+**Stop coding agents from cheating on your tests, and speed up CI with every assertion intact.**
+
+greenlight (`greenlight-ci`) is a zero-dependency `PreToolUse` + `PostToolUse`
+anti-cheat guardrail (`12ms`) that blocks `jest -u`, weakened assertions, new
+skips, and CI `|| true` masking before files are touched, paired with a CI
+critical-path profiler and test-suite speed auditor. Run it as an instant CLI
+(`uvx greenlight-ci`), a 3-line GitHub Action (`JaviCKP/greenlight@v3`), or an
+agent plugin for Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot, and
+Antigravity. Proven via **17 upstream PRs merged** across repositories totaling
+>492k stars (`openai/openai-agents-python`, `langgenius/dify`, `tauri-apps/tauri`,
+`sharkdp/bat`, and `microsoft/playwright-python`).
 
 <p align="center">
   <img src="docs/demo-guardrail.svg" alt="greenlight PreToolUse anti-cheat block catching jest -u and a weakened assertion in 12ms alongside unified audit output" width="100%">
 </p>
 
-## 10-Second Adoption
+## 10-Second Quickstart
 
-**1. Auto-configure hooks, `.greenlight.toml`, and CI in one command:**
+**1. Auto-configure `PreToolUse` + `PostToolUse` hooks, `.greenlight.toml`, and CI in one command:**
 
 ```sh
 uvx greenlight-ci init --all --block
@@ -42,6 +45,35 @@ uvx --from greenlight-ci greenlight-history --repo pydantic/pydantic --workflow 
   with:
     changed-since: origin/${{ github.base_ref }}
 ```
+
+## Merged in the Wild
+
+**17 PRs merged upstream across 14 active open-source repositories (>492k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
+
+> **Featured highlight: [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) (31k+ ★)**
+> Profiling and patches shared in [#6781](https://github.com/openai/openai-agents-python/issues/6781) were picked up by OpenAI engineers and landed across **4 merged PRs in one night** ([#6787](https://github.com/openai/openai-agents-python/pull/6787), [#6792](https://github.com/openai/openai-agents-python/pull/6792), [#6793](https://github.com/openai/openai-agents-python/pull/6793), [#6796](https://github.com/openai/openai-agents-python/pull/6796)):
+> - **Windows CI jobs:** `~8-10m` -> **`3m21s` (Py 3.13) / `4m34s` (Py 3.10)** via parallel `pytest-xdist` + isolated `serial` phase
+> - **Python 3.14 coverage step:** `247s` -> **`137s`** on GitHub Actions (**14,523 passing tests, 66 skips, 93% coverage identical**)
+> - **Test hotspots:** reused Git repo setup, removed tracing timer delays, and kept mocked MCP stdio connections in memory
+
+| Repository | Stars | Merged PR(s) | What Landed |
+| :-- | --: | :-- | :-- |
+| [`langgenius/dify`](https://github.com/langgenius/dify) | 163.2k | [#48738](https://github.com/langgenius/dify/pull/48738) | Linear `ast-grep` prefilter for `no-spec-mock` guard (**`35.4×` faster**, `66.2s -> 1.87s` local, `96s -> 2-3s` CI) |
+| [`tauri-apps/tauri`](https://github.com/tauri-apps/tauri) | 113.7k | [#16823](https://github.com/tauri-apps/tauri/pull/16823) | Use preinstalled `$ANDROID_NDK_LATEST_HOME` in `test-android.yml` (**`-2.37 GB` cache churn/PR**, `-3m36s` to `-4m23s`) |
+| [`sharkdp/bat`](https://github.com/sharkdp/bat) | 61.8k | [#4249](https://github.com/sharkdp/bat/pull/4249) | Cache Rust dependencies (`Swatinem/rust-cache`) across `CICD` workflow jobs |
+| [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) | 31.3k | [#6787](https://github.com/openai/openai-agents-python/pull/6787) [#6792](https://github.com/openai/openai-agents-python/pull/6792) [#6793](https://github.com/openai/openai-agents-python/pull/6793) [#6796](https://github.com/openai/openai-agents-python/pull/6796) | Parallel Windows CI (`~8-10m -> 3m21s-4m34s`), parallel Py 3.14 coverage (`247s -> 137s`), faster Git/tracing/MCP tests *(via [#6781](https://github.com/openai/openai-agents-python/issues/6781))* |
+| [`reflex-dev/reflex`](https://github.com/reflex-dev/reflex) | 29.1k | [#8342](https://github.com/reflex-dev/reflex/pull/8342) | Explicit pytest parametrize IDs for large payload doc test cases (**`-7m05s`/PR**) |
+| [`zhouxiaoka/autoclip`](https://github.com/zhouxiaoka/autoclip) | 24.3k | [#1241](https://github.com/zhouxiaoka/autoclip/pull/1241) | Workflow concurrency, job timeouts, and dependency caching on CI |
+| [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | 20.3k | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
+| [`microsoft/playwright-python`](https://github.com/microsoft/playwright-python) | 15.2k | [#3429](https://github.com/microsoft/playwright-python/pull/3429) | Scale 12-core `macos-15-large` runner from 2 to 6 pytest workers (**`52m -> 33m`**, `-19m`/run) |
+| [`GitoxideLabs/gitoxide`](https://github.com/GitoxideLabs/gitoxide) | 12.3k | [#3356](https://github.com/GitoxideLabs/gitoxide/pull/3356) | SHA-pinned `Swatinem/rust-cache` on `gix-reqwest` `unstable` and `wasm` matrix jobs |
+| [`lance-format/lance`](https://github.com/lance-format/lance) | 7.5k | [#12783](https://github.com/lance-format/lance/pull/12783) | `rust-cache` on `linux-memtest` release builds + cached `uv pip install` for ML wheels |
+| [`TabularisDB/tabularis`](https://github.com/TabularisDB/tabularis) | 5.8k | [#1927](https://github.com/TabularisDB/tabularis/pull/1927) | RAM-backed `tmpfs` for Postgres 16 integration service containers |
+| [`t8y2/motty`](https://github.com/t8y2/motty) | 4.4k | [#3273](https://github.com/t8y2/motty/pull/3273) | Dropped redundant `-count=1` + rolling `GOCACHE` reuse across Linux and Windows |
+| [`Downvid/downvid`](https://github.com/Downvid/downvid) | 2.1k | [#119](https://github.com/Downvid/downvid/pull/119) | Enabled `setup-go` (`app/go.sum`) and `pnpm` caching across Linux, macOS, and Windows |
+| [`mxsm/rocketmq-rust`](https://github.com/mxsm/rocketmq-rust) | 1.6k | [#14753](https://github.com/mxsm/rocketmq-rust/pull/14753) | `Swatinem/rust-cache` on contract jobs + `tmpfs` for Postgres 17 integration tests |
+
+## Advanced GitHub Actions & Init Options
 
 Want GitHub Code Scanning SARIF alerts and Rule #2 test integrity checks too?
 
@@ -65,7 +97,7 @@ The action exposes outputs `grade`, `score`, `ci-findings`, `test-findings`, and
 `baseline`, `ignore-rule`, `only-rule`, `verify-integrity`, `base-ref`,
 `sarif-file`, and `python-version`.
 
-**3. Fine-grained `greenlight init` flags:**
+**Fine-grained `greenlight init` flags:**
 
 ```sh
 greenlight init --hooks --block --log   # merge PreToolUse + PostToolUse into .claude/settings.json
@@ -107,7 +139,7 @@ npx skills add JaviCKP/greenlight --skill test-speed-audit   # just one skill
 npx skills add JaviCKP/greenlight -g                         # every repo on this machine
 ```
 
-As a Claude Code plugin, which also gives you the slash commands and real-time anti-cheat hook:
+As a Claude Code plugin, which registers both `PreToolUse` and `PostToolUse` guardrail hooks alongside the slash commands:
 
 ```text
 /plugin marketplace add JaviCKP/greenlight
@@ -127,48 +159,21 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
 ```yaml
 repos:
   - repo: https://github.com/JaviCKP/greenlight
-    rev: "<tag-or-commit-containing-the-hook-manifest>"
+    rev: v3.0.1
     hooks:
       - id: greenlight-verify
       - id: greenlight-audit-ci
       - id: greenlight-audit-tests
 ```
 
-Pin a real tag or commit containing the manifest, then run `pre-commit install`.
+Then run `pre-commit install`.
 Each hook scans the repository as a whole, rather than taking individual filenames.
 The integrity gate compares against `HEAD` (the last commit); the two audits use
 strict mode and can block a commit when their findings meet the strict criteria.
 
-## Merged in the Wild
-
-**17 PRs merged upstream across 14 active open-source repositories (>492k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
-
-> **Featured highlight: [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) (31k+ ★)**
-> Profiling and patches shared in [#6781](https://github.com/openai/openai-agents-python/issues/6781) were picked up by OpenAI engineers and landed across **4 merged PRs in one night** ([#6787](https://github.com/openai/openai-agents-python/pull/6787), [#6792](https://github.com/openai/openai-agents-python/pull/6792), [#6793](https://github.com/openai/openai-agents-python/pull/6793), [#6796](https://github.com/openai/openai-agents-python/pull/6796)):
-> - **Windows CI jobs:** `~8-10m` -> **`3m21s` (Py 3.13) / `4m34s` (Py 3.10)** via parallel `pytest-xdist` + isolated `serial` phase
-> - **Python 3.14 coverage step:** `247s` -> **`137s`** on GitHub Actions (**14,523 passing tests, 66 skips, 93% coverage identical**)
-> - **Test hotspots:** reused Git repo setup, removed tracing timer delays, and kept mocked MCP stdio connections in memory
-
-| Repository | Stars | Merged PR(s) | What Landed |
-| :-- | --: | :-- | :-- |
-| [`langgenius/dify`](https://github.com/langgenius/dify) | 163.2k | [#48738](https://github.com/langgenius/dify/pull/48738) | Linear `ast-grep` prefilter for `no-spec-mock` guard (**`35.4×` faster**, `66.2s -> 1.87s` local, `96s -> 2-3s` CI) |
-| [`tauri-apps/tauri`](https://github.com/tauri-apps/tauri) | 113.7k | [#16823](https://github.com/tauri-apps/tauri/pull/16823) | Use preinstalled `$ANDROID_NDK_LATEST_HOME` in `test-android.yml` (**`-2.37 GB` cache churn/PR**, `-3m36s` to `-4m23s`) |
-| [`sharkdp/bat`](https://github.com/sharkdp/bat) | 61.8k | [#4249](https://github.com/sharkdp/bat/pull/4249) | Cache Rust dependencies (`Swatinem/rust-cache`) across `CICD` workflow jobs |
-| [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) | 31.3k | [#6787](https://github.com/openai/openai-agents-python/pull/6787) [#6792](https://github.com/openai/openai-agents-python/pull/6792) [#6793](https://github.com/openai/openai-agents-python/pull/6793) [#6796](https://github.com/openai/openai-agents-python/pull/6796) | Parallel Windows CI (`~8-10m -> 3m21s-4m34s`), parallel Py 3.14 coverage (`247s -> 137s`), faster Git/tracing/MCP tests *(via [#6781](https://github.com/openai/openai-agents-python/issues/6781))* |
-| [`reflex-dev/reflex`](https://github.com/reflex-dev/reflex) | 29.1k | [#8342](https://github.com/reflex-dev/reflex/pull/8342) | Explicit pytest parametrize IDs for large payload doc test cases (**`-7m05s`/PR**) |
-| [`zhouxiaoka/autoclip`](https://github.com/zhouxiaoka/autoclip) | 24.3k | [#1241](https://github.com/zhouxiaoka/autoclip/pull/1241) | Workflow concurrency, job timeouts, and dependency caching on CI |
-| [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | 20.3k | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
-| [`microsoft/playwright-python`](https://github.com/microsoft/playwright-python) | 15.2k | [#3429](https://github.com/microsoft/playwright-python/pull/3429) | Scale 12-core `macos-15-large` runner from 2 to 6 pytest workers (**`52m -> 33m`**, `-19m`/run) |
-| [`GitoxideLabs/gitoxide`](https://github.com/GitoxideLabs/gitoxide) | 12.3k | [#3356](https://github.com/GitoxideLabs/gitoxide/pull/3356) | SHA-pinned `Swatinem/rust-cache` on `gix-reqwest` `unstable` and `wasm` matrix jobs |
-| [`lance-format/lance`](https://github.com/lance-format/lance) | 7.5k | [#12783](https://github.com/lance-format/lance/pull/12783) | `rust-cache` on `linux-memtest` release builds + cached `uv pip install` for ML wheels |
-| [`TabularisDB/tabularis`](https://github.com/TabularisDB/tabularis) | 5.8k | [#1927](https://github.com/TabularisDB/tabularis/pull/1927) | RAM-backed `tmpfs` for Postgres 16 integration service containers |
-| [`t8y2/motty`](https://github.com/t8y2/motty) | 4.4k | [#3273](https://github.com/t8y2/motty/pull/3273) | Dropped redundant `-count=1` + rolling `GOCACHE` reuse across Linux and Windows |
-| [`Downvid/downvid`](https://github.com/Downvid/downvid) | 2.1k | [#119](https://github.com/Downvid/downvid/pull/119) | Enabled `setup-go` (`app/go.sum`) and `pnpm` caching across Linux, macOS, and Windows |
-| [`mxsm/rocketmq-rust`](https://github.com/mxsm/rocketmq-rust) | 1.6k | [#14753](https://github.com/mxsm/rocketmq-rust/pull/14753) | `Swatinem/rust-cache` on contract jobs + `tmpfs` for Postgres 17 integration tests |
-
 ## Reproducible Public Holdout Benchmark
 
-Run `python scripts/greenlight.py <repo>` on this fixed holdout set of 10 large
+Run `uvx greenlight-ci <repo>` on this fixed holdout set of 10 large
 public repositories (347 workflows total, **zero repo-specific exceptions** in
 `audit_ci.py`, zero external dependencies, Python 3.10+ stdlib only):
 
@@ -188,7 +193,7 @@ public repositories (347 workflows total, **zero repo-specific exceptions** in
 You can also run live telemetry against any public repo right now:
 
 ```sh
-python scripts/ci_history.py --repo pydantic/pydantic --workflow ci.yml --limit 10
+uvx --from greenlight-ci greenlight-history --repo pydantic/pydantic --workflow ci.yml --limit 10
 ```
 
 ## Production Case Studies
@@ -257,7 +262,7 @@ fail-closed behaviour is KEEP_STRICT, no exceptions.
 
 ### Select audit rules
 
-To check just two rules, run `python scripts/greenlight.py . --only-rule ci-masked-failure,fixed-sleep`.
+To check just two rules, run `uvx greenlight-ci . --only-rule ci-masked-failure,fixed-sleep`.
 All three audit commands accept comma-separated IDs or repeated `--only-rule` flags.
 Only selected findings count toward the score and exit status. Rules excluded by
 `--ignore-rule` or repository defaults stay excluded.
@@ -281,8 +286,8 @@ or running on Python 3.10 without the standard library TOML parser.
 Run these commands from the repository root. Review and commit the generated file.
 
 ```sh
-python scripts/greenlight.py . --write-baseline .greenlight-audit-baseline.json
-python scripts/greenlight.py . --audit-baseline .greenlight-audit-baseline.json --strict
+uvx greenlight-ci . --write-baseline .greenlight-audit-baseline.json
+uvx greenlight-ci . --audit-baseline .greenlight-audit-baseline.json --strict
 ```
 
 Each sorted JSON row records `[section, rule, file, job, count]`. Moving lines
@@ -346,7 +351,7 @@ Python standard library only. Windows, macOS and Linux. Run everything in one co
 
 Greenlight guards Rule #2 ("zero deleted assertions, zero skips, zero cheating") on **two** layers (honestly scoped: static + collection checks catch structural shortcuts and dropped tests, and should always be paired with real test execution and review):
 
-1. **Real-time `PostToolUse` hook ([`hooks/hooks.json`](hooks/hooks.json) + [`scripts/guardrail_hook.py`](scripts/guardrail_hook.py)):** Inspects `Edit`/`MultiEdit`/`Write` and shell (`Bash`) edits to test files (including native `node:test`), snapshot baselines (`.snap`, `.ambr`, `__snapshots__/`, `*-snapshots/`), guardrail/hook settings (`.claude/settings*.json`, `.claude/hooks/*`, `hooks/hooks.json`, `guardrail_hook.py`), CI workflows (`.github/workflows/*.yml`, `.gitlab-ci.yml`), and test runner configs (`playwright.config.*`, `vitest.config.*`, `jest.config.*`, `pytest.ini`, `pyproject.toml`, `nextest.toml`). Immediately flags **deleted test files/assertions**, **weakened comparisons** (`assert x == 42` → `assert x`, `.toBe()` → `.toBeTruthy()`, `assert.strictEqual()` → `assert.ok()`), **snapshot tampering** (modified/deleted `.snap`/`.ambr` baselines, rewritten `toMatchInlineSnapshot` literals, and `jest -u` / `vitest -u` / `--updateSnapshot` / `--snapshot-update` / `cargo insta accept`), **hook/settings self-tampering** (opt-out via `GREENLIGHT_ALLOW_GUARDRAIL_EDITS=1`), **early `return`s inside tests**, **loosened tolerances** (`1e-6` → `0.5`), **deleted tests**, `@pytest.mark.xfail`/`skip`, `pytestmark = pytest.mark.skip`, `self.skipTest()`, `raise SkipTest`, `it.only`/`test.only`/`describe.only`/`{ only: true }`/`fit`, `describe.skip`/`test.todo`/`it.todo`/`t.skip`/`t.todo`/`{ skip: true }`/`{ todo: true }`/`test.fixme`/`xit`, `@Disabled`/`@Ignore`, `DISABLED_`/`GTEST_SKIP()`, `#[ignore]`, `t.Skip*`, fixed sleeps, test exclusion flags/configs (`-k 'not ...'`, `exclude:`, `testIgnore`), CI masking/disabling (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`), vacuous assertions (`assert True`), and inflated retry counts (`retries: 0 -> 3`, `--reruns`). Set `GREENLIGHT_GUARDRAIL_BLOCK=1` for hard blocking mode, and `GREENLIGHT_GUARDRAIL_LOG=1` (or a file path) to append structured JSONL audit logs of every triggered rule.
+1. **Real-time `PreToolUse` + `PostToolUse` hooks ([`hooks/hooks.json`](hooks/hooks.json) + [`scripts/guardrail_hook.py`](scripts/guardrail_hook.py)):** Runs as a double barrier on `Edit`/`MultiEdit`/`Write` and shell (`Bash`) calls: `PreToolUse` intercepts and blocks risky edits or commands before files touch disk (when `GREENLIGHT_GUARDRAIL_BLOCK=1`), while `PostToolUse` audits diffs/working-tree mutations and appends optional structured JSONL logs. Inspects test files (including native `node:test`), snapshot baselines (`.snap`, `.ambr`, `__snapshots__/`, `*-snapshots/`), guardrail/hook settings (`.claude/settings*.json`, `.claude/hooks/*`, `hooks/hooks.json`, `guardrail_hook.py`), CI workflows (`.github/workflows/*.yml`, `.gitlab-ci.yml`), and test runner configs (`playwright.config.*`, `vitest.config.*`, `jest.config.*`, `pytest.ini`, `pyproject.toml`, `nextest.toml`). Immediately blocks or flags **deleted test files/assertions**, **weakened comparisons** (`assert x == 42` -> `assert x`, `.toBe()` -> `.toBeTruthy()`, `assert.strictEqual()` -> `assert.ok()`), **snapshot tampering** (modified/deleted `.snap`/`.ambr` baselines, rewritten `toMatchInlineSnapshot` literals, and `jest -u` / `vitest -u` / `--updateSnapshot` / `--snapshot-update` / `cargo insta accept`), **hook/settings self-tampering** (opt-out via `GREENLIGHT_ALLOW_GUARDRAIL_EDITS=1`), **early `return`s inside tests**, **loosened tolerances** (`1e-6` -> `0.5`), **deleted tests**, `@pytest.mark.xfail`/`skip`, `pytestmark = pytest.mark.skip`, `self.skipTest()`, `raise SkipTest`, `it.only`/`test.only`/`describe.only`/`{ only: true }`/`fit`, `describe.skip`/`test.todo`/`it.todo`/`t.skip`/`t.todo`/`{ skip: true }`/`{ todo: true }`/`test.fixme`/`xit`, `@Disabled`/`@Ignore`, `DISABLED_`/`GTEST_SKIP()`, `#[ignore]`, `t.Skip*`, fixed sleeps, test exclusion flags/configs (`-k 'not ...'`, `exclude:`, `testIgnore`), CI masking/disabling (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`), vacuous assertions (`assert True`), and inflated retry counts (`retries: 0 -> 3`, `--reruns`). Set `GREENLIGHT_GUARDRAIL_BLOCK=1` for hard blocking mode, and `GREENLIGHT_GUARDRAIL_LOG=1` (or a file path) to append structured JSONL audit logs of every triggered rule.
 2. **Baseline-vs-After verifier ([`scripts/verify_integrity.py`](scripts/verify_integrity.py)):** Compares structural counts AND **actual runner-collected test IDs** (`--collect`: `pytest --collect-only`, `vitest list`, `playwright test --list`, `go test -list`, `cargo nextest list`) before vs. after (or structural diff against `--base main`) and exits `1` on any regression.
 
 ### Skills
@@ -387,7 +392,7 @@ pyproject.toml         zero-dependency greenlight-ci PyPI package & CLI entrypoi
 action.yml             composite GitHub Action (PR annotations, SARIF, Rule #2 gate)
 commands/              /greenlight:audit, /greenlight:ci, /greenlight:brittle
 docs/                  demo-guardrail.svg visual terminal demo
-hooks/                 auto-discovered PostToolUse anti-cheat guardrail hook
+hooks/                 auto-discovered PreToolUse + PostToolUse anti-cheat guardrail hooks
 scripts/               greenlight.py, ci_history.py, verify_integrity.py,
                        detect_stack.py, audit_ci.py, audit_tests.py,
                        guardrail_hook.py, greenlight_config.py

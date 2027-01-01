@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "greenlight-ci"
-version = "3.0.0"
+version = "3.0.1"
 description = "Zero-dependency CI bottleneck auditor, live GitHub Actions critical-path telemetry, static test-suite speed auditor, and Rule #2 test integrity gate."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,7 @@ keywords = [
     "ci",
     "cd",
     "github-actions",
+    "github-action",
     "gitlab-ci",
     "docker",
     "testing",
@@ -24,6 +25,13 @@ keywords = [
     "vitest",
     "playwright",
     "performance",
+    "claude-code",
+    "ai-agents",
+    "coding-agents",
+    "codex",
+    "cursor",
+    "guardrails",
+    "pre-commit",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

@@ -1,6 +1,17 @@
 {
-  "description": "Greenlight Rule #2 anti-cheat guardrail: flags deleted/weakened assertions and tests, snapshot tampering (.snap/.ambr/inline snapshots & jest/vitest -u), hook/settings self-tampering, skips/xfails/.only/@Disabled, fixed sleeps, CI || true/continue-on-error masking, and inflated test retries (with optional JSONL audit logging).",
+  "description": "Greenlight Rule #2 anti-cheat guardrail (PreToolUse + PostToolUse): blocks or flags deleted/weakened assertions and tests, snapshot tampering (.snap/.ambr/inline snapshots & jest/vitest -u), hook/settings self-tampering, skips/xfails/.only/@Disabled, fixed sleeps, CI || true/continue-on-error masking, and inflated test retries (with optional JSONL audit logging).",
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B \"${CLAUDE_PLUGIN_ROOT}/scripts/guardrail_hook.py\" 2>/dev/null || python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/guardrail_hook.py\""
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Edit|MultiEdit|Write|Bash",

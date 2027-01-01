@@ -154,6 +154,30 @@ class ManifestAndContentTests(unittest.TestCase):
         self.assertEqual(entry["source"], "./")
         self.assertEqual(entry["repository"], EXPECTED_REPO_URL)
 
+    def test_plugin_hooks_json_registers_pre_and_post_tool_use(self) -> None:
+        hooks_path = REPO_ROOT / "hooks" / "hooks.json"
+        self.assertTrue(hooks_path.is_file(), "Missing hooks/hooks.json")
+        hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+        hooks_map = hooks_doc.get("hooks")
+        self.assertIsInstance(hooks_map, dict)
+        for event_name in ("PreToolUse", "PostToolUse"):
+            entries = hooks_map.get(event_name)
+            self.assertIsInstance(entries, list, f"Missing {event_name} hook list")
+            self.assertGreaterEqual(len(entries), 1, f"Empty {event_name} hook list")
+            matcher_entry = entries[0]
+            self.assertEqual(
+                matcher_entry.get("matcher"),
+                greenlight._GUARDRAIL_MATCHER,
+                f"Unexpected matcher for {event_name}",
+            )
+            cmd_hooks = matcher_entry.get("hooks", [])
+            self.assertGreaterEqual(len(cmd_hooks), 1)
+            self.assertEqual(cmd_hooks[0].get("type"), "command")
+            self.assertIn(
+                "${CLAUDE_PLUGIN_ROOT}/scripts/guardrail_hook.py",
+                cmd_hooks[0].get("command", ""),
+            )
+
     def test_pre_commit_hooks_match_package_scripts(self) -> None:
         manifest = REPO_ROOT / ".pre-commit-hooks.yaml"
         self.assertTrue(manifest.is_file())
@@ -4434,7 +4458,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "3.0.0"
+        expected_version = "3.0.1"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
