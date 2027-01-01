@@ -402,6 +402,26 @@ class DetectStackTests(unittest.TestCase):
             (root / "requirements-dev.txt").write_text("uv>=0.5\n", encoding="utf-8")
             self.assertIn("uv", detect_stack.detect_repo(root)["runners"])
 
+    def test_bun_affected_command_without_vitest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text('{"scripts":{"test":"bun test"}}', encoding="utf-8")
+            (root / "bun.lock").touch()
+
+            def affected() -> str:
+                return detect_stack.detect_repo(root)["baseline_commands"]["typescript-js"]["affected_pr"]
+
+            self.assertEqual(affected(), "bun test <changed_test_files>")
+            for config, expected in (
+                ("turbo.json", "npx turbo run test --affected"),
+                ("nx.json", "npx nx affected -t test"),
+                ("vitest.config.ts", "npx vitest run --changed=origin/main"),
+            ):
+                with self.subTest(config=config):
+                    (root / config).touch()
+                    self.assertEqual(affected(), expected)
+                    (root / config).unlink()
+
     def test_jest_baseline_and_profile_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

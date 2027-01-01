@@ -553,6 +553,8 @@ def _build_baseline_commands(
             affected = "npx nx affected -t test"
         elif "jest" in runners and "vitest" not in runners:
             affected = "npx jest --changedSince=origin/main"
+        elif "bun" in runners and "vitest" not in runners:
+            affected = "bun test <changed_test_files>"
         else:
             affected = "npx vitest run --changed=origin/main"
 
