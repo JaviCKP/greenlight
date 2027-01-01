@@ -140,7 +140,14 @@ def classify_file(file_path: str) -> str | None:
     if (
         ("/.github/workflows/" in low_norm or low_norm.startswith(".github/workflows/"))
         and path.suffix.lower() in {".yml", ".yaml"}
-    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"} or (
+    ) or name.lower() in {
+        ".gitlab-ci.yml",
+        ".gitlab-ci.yaml",
+        "azure-pipelines.yml",
+        "azure-pipelines.yaml",
+        ".azure-pipelines.yml",
+        ".azure-pipelines.yaml",
+    } or (
         ("/.circleci/" in low_norm or low_norm.startswith(".circleci/"))
         and low_name in {"config.yml", "config.yaml"}
     ):
@@ -232,6 +239,7 @@ _JS_SCOPED_LABELS = frozenset({"{ skip: ... }", "{ todo: ... }", "{ only: true }
 WORKFLOW_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("|| true", re.compile(r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$)")),
     ("continue-on-error: true", re.compile(r"\bcontinue-on-error\s*:\s*true\b", re.I)),
+    ("continueOnError: true", re.compile(r"\bcontinueOnError\s*:\s*['\"]?true['\"]?\b", re.I)),
     ("allow_failure: true", re.compile(r"\ballow_failure\s*:\s*true\b", re.I)),
     ("if: false", re.compile(r"^\s*(?:-\s+)?if\s*:\s*['\"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['\"]?\s*$", re.I)),
     ("when: never", re.compile(r"^\s*(?:-\s+)?when\s*:\s*never\b", re.I)),

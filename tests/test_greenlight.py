@@ -2735,6 +2735,78 @@ e2e:
             self.assertIn("turbo run test --affected", stack_data["baseline_commands"]["typescript-js"]["affected_pr"])
 
 
+class AzurePipelinesAuditTests(unittest.TestCase):
+    NOISY = """\
+jobs:
+  - job: test_all
+    steps:
+      - script: npm ci
+      - script: pytest || true
+      - script: npx playwright test
+      - script: go test -count=1 ./...
+      - bash: pytest tests/unit
+        continueOnError: true
+"""
+
+    CLEAN = """\
+jobs:
+  - job: test_cached
+    timeoutInMinutes: 15
+    strategy:
+      parallel: 4
+    steps:
+      - task: Cache@2
+        inputs:
+          key: 'npm | "$(Agent.OS)" | package-lock.json'
+          path: $(npm_config_cache)
+      - script: npm ci
+      - script: npx playwright test --shard=$(System.JobPositionInPhase)/$(System.TotalJobsInPhase)
+      - script: go test ./...
+"""
+
+    def test_azure_pipelines_noisy_vs_clean_and_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "azure-pipelines.yml"
+            cfg.write_text(self.NOISY, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            self.assertIn("azure-pipelines.yml", data["workflows_scanned"])
+            rules = {f["rule"] for f in data["findings"]}
+            expected = {
+                "azure-missing-cache",
+                "azure-missing-timeout",
+                "ci-masked-failure",
+                "unsharded-playwright",
+                "go-test-count-1",
+            }
+            self.assertTrue(expected.issubset(rules), f"Missing Azure rules: {expected - rules}")
+            masked = [f for f in data["findings"] if f["rule"] == "ci-masked-failure"]
+            self.assertGreaterEqual(len(masked), 2)
+
+            stack_data = detect_stack.detect_repo(root)
+            self.assertIn("azure-pipelines.yml", stack_data["ci_workflows"])
+
+            cfg.write_text(self.CLEAN, encoding="utf-8")
+            clean_data = audit_ci.audit_repo(root)
+            self.assertEqual(clean_data["findings"], [])
+
+        for fname in ("azure-pipelines.yml", "azure-pipelines.yaml", ".azure-pipelines.yml", ".azure-pipelines.yaml"):
+            self.assertEqual(guardrail_hook.classify_file(fname), "workflow")
+            self.assertIn(f"/{fname}", greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertIn("azure-missing-cache", greenlight._CI_RULE_WEIGHTS)
+        self.assertIn("azure-missing-timeout", greenlight._CI_RULE_WEIGHTS)
+
+        # Verify continueOnError: true tamper detection in both guardrail_hook and verify_integrity
+        self.assertTrue(
+            any(label == "continueOnError: true" and pat.search("continueOnError: true") for label, pat in guardrail_hook.WORKFLOW_PATTERNS)
+        )
+        self.assertEqual(
+            verify_integrity._count_workflow_metrics("  - script: pytest\n    continueOnError: true\n")["masked_ci"],
+            1,
+        )
+
+
 class CircleCiAuditTests(unittest.TestCase):
     MESSY = """\
 version: 2.1

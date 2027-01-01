@@ -77,7 +77,7 @@ _PY_FALLBACK_SKIP_RE = re.compile(
 )
 _PY_SKIP_MARKS = frozenset({"skip", "skipif", "xfail"})
 _WORKFLOW_MASK_RE = re.compile(
-    r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b"
+    r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$|\bcontinue-on-error\s*:\s*true\b|\bcontinueOnError\s*:\s*['\"]?true['\"]?\b|\ballow_failure\s*:\s*true\b"
     r"|^\s*(?:-\s+)?if\s*:\s*['\"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['\"]?\s*$|^\s*(?:-\s+)?when\s*:\s*never\b)",
     re.I,
 )
