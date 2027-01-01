@@ -1318,6 +1318,69 @@ class AuditTestsSuiteTests(unittest.TestCase):
 
 
 class GuardrailHookTests(unittest.TestCase):
+    def _pre_hook(self, tool, inputs, block="1"):
+        buf = io.StringIO()
+        payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": inputs}
+        with mock.patch.dict(os.environ, GREENLIGHT_GUARDRAIL_BLOCK=block), redirect_stdout(buf):
+            self.assertEqual(guardrail_hook.main(stdin_text=json.dumps(payload)), 0)
+        if not buf.getvalue():
+            return None
+        output = json.loads(buf.getvalue())
+        self.assertNotIn("decision", output)
+        specific = output["hookSpecificOutput"]
+        self.assertEqual(specific["hookEventName"], "PreToolUse")
+        if block == "1":
+            self.assertEqual(specific["permissionDecision"], "deny")
+            return specific["permissionDecisionReason"]
+        self.assertNotIn("permissionDecision", specific)
+        return specific["additionalContext"]
+
+    def test_pre_edit_and_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test_auth.py"
+            original = "def test_login():\n    assert ok\n"
+            path.write_text(original, encoding="utf-8")
+            edit = dict(file_path=str(path), old_string="assert", new_string="return")
+            self.assertIn("deleted assertions", self._pre_hook("Edit", edit))
+            self.assertIn("deleted assertions", self._pre_hook("Edit", edit, "0"))
+            write = dict(file_path=str(path), content="")
+            self.assertIn("deleted tests", self._pre_hook("Write", write))
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_pre_multi_edit_uses_final_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "login.test.js"
+            original = "function fit() {}\nprobe('x', () => {});\nexpect(x).toMatchInlineSnapshot(`old`);"
+            path.write_text(original, encoding="utf-8")
+            edits = [dict(old_string="probe('x'", new_string="fit('x'")]
+            inputs = dict(file_path=str(path), edits=edits)
+            self.assertIsNone(self._pre_hook("MultiEdit", inputs))
+            edits.append(dict(old_string="function fit", new_string="function fn"))
+            edits.append(dict(old_string="old", new_string="changed"))
+            reason = self._pre_hook("MultiEdit", inputs)
+            self.assertIn("fit", reason)
+            self.assertIn("snapshot", reason)
+
+    def test_bash_snapshot_command_without_file_hits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for event in ("PreToolUse", "PostToolUse"):
+                with self.subTest(event=event):
+                    payload = {"hook_event_name": event, "tool_name": "Bash",
+                               "tool_input": {"command": "jest -u"}, "cwd": tmp}
+                    result = guardrail_hook._evaluate_payload(payload)
+                    self.assertIsNotNone(result)
+                    self.assertEqual(result[1], "jest -u")
+
+    def test_pre_bash_checks_command_only(self):
+        with mock.patch.object(subprocess, "run") as run:
+            for cmd in ("jest -u", "rm tests/test_auth.py", "git rm -- 'a b.snap'",
+                        "unlink hooks/hooks.json", "true && mv -f tests/test_a.py a.py"):
+                with self.subTest(cmd=cmd):
+                    self.assertIn("Rule #2", self._pre_hook("Bash", {"command": cmd}))
+            for cmd in ("echo rm tests/test_auth.py", "mv a.py tests/test_a.py", "rm notes.txt"):
+                self.assertIsNone(self._pre_hook("Bash", {"command": cmd}))
+            run.assert_not_called()
+
     def test_warns_on_newly_introduced_sleeps_and_skips(self) -> None:
         cases = [
             ("Edit", "tests/test_api.py", "time.sleep(0.5)", "time.sleep("),
@@ -5722,6 +5785,27 @@ class PythonModuleAndRuntimeSkipTests(unittest.TestCase):
 
 class V270GuardrailTamperAndLogTests(unittest.TestCase):
     """v2.7.0: hook/settings self-tampering guard and optional JSONL audit log."""
+
+    def test_report_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".greenlight-guardrail.jsonl"
+            cmd = [sys.executable, "-B", str(SCRIPTS_DIR / "guardrail_hook.py"), "--report"]
+
+            def report(*args):
+                return subprocess.run([*cmd, *args], cwd=tmp, input="", capture_output=True, text=True)
+
+            self.assertEqual(report().returncode, 2)
+            event = dict(tool="Edit", target="a.snap", hits=["modified snapshot"], blocked=True)
+            path.write_text(json.dumps(event) + "\n\nbad\n[]\n{}\n" +
+                            json.dumps(dict(event, tool="Write", blocked=False)), encoding="utf-8")
+            self.assertIn("modified snapshot", report().stdout)
+            result = report(str(path), "--json")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout), {
+                "blocked": 1, "warned": 1, "targets": {"a.snap": 2},
+                "tools": {"Edit": 1, "Write": 1}, "hits": {"modified snapshot": 2},
+            })
+
 
     def test_classify_guardrail_files_and_non_guardrail_files(self) -> None:
         self.assertEqual(guardrail_hook.classify_file(".claude/settings.json"), "guardrail")
