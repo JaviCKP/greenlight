@@ -236,6 +236,25 @@ def _vacuous_assertion(rel_path: str, line: int) -> Finding:
     )
 
 
+def _rust_integration_file(path: Path, root: Path | None) -> bool:
+    if root is None:
+        return "tests" in path.parts[:-1]
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return "tests" in path.parts[:-1]
+    if "tests" in relative.parts[:-1]:
+        return True
+    # Auditing tests/ or tests/cart.rs makes tests/ itself the display root.
+    # Do not cross a crate or repository boundary just because it lives under tests/.
+    if root.name != "tests":
+        return False
+    return not any(
+        (root / parent / "Cargo.toml").exists() or (root / parent / ".git").exists()
+        for parent in relative.parents
+    )
+
+
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
     """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir', 'ruby', 'scala', 'swift') for test files."""
     name = path.name
@@ -263,13 +282,8 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "scala"
     if SWIFT_TEST_RE.match(name):
         return "swift"
-    if path.suffix == ".rs":
-        try:
-            rel_parts = path.relative_to(root).parts if root is not None else path.parts
-        except ValueError:
-            rel_parts = path.parts
-        if "tests" in rel_parts[:-1]:
-            return "rust"
+    if path.suffix == ".rs" and _rust_integration_file(path, root):
+        return "rust"
     return None
 
 
@@ -1365,8 +1379,8 @@ def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
-def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
-    if "tests" not in Path(rel_path).parts[:-1]:
+def _audit_rust_file(rel_path: str, text: str, *, integration: bool) -> list[Finding]:
+    if not integration:
         masked = rust_cfg_test_masked(text)
         if masked is not None:
             text = masked
@@ -1680,7 +1694,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
         elif stack in {"csharp", "cpp"}:
             findings.extend(_audit_c_family_file(rel, text, stack))
         elif stack == "rust":
-            findings.extend(_audit_rust_file(rel, text))
+            findings.extend(_audit_rust_file(rel, text, integration=_rust_integration_file(fpath, root)))
         elif stack == "dart":
             findings.extend(_audit_dart_file(rel, text))
         elif stack == "elixir":
