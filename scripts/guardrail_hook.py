@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Anti-cheat PostToolUse guardrail hook for Greenlight (Rule #2).
+"""Anti-cheat PreToolUse and PostToolUse guardrail hook for Greenlight (Rule #2).
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
   1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP, Dart, Elixir, Ruby):
@@ -32,12 +32,15 @@ Reads the Claude Code hook JSON payload from stdin and inspects:
      - Retry inflation (`retries: 0` -> `retries: 3`, `retries = 2`, `--reruns 3`)
      - Newly added test exclusions (`exclude:`, `testPathIgnorePatterns`, `testIgnore`, `-k 'not ...'`, `--ignore`)
 
-Always exits 0 and stays completely silent on clean edits. Set `GREENLIGHT_GUARDRAIL_BLOCK=1`
-to emit a hard `"decision": "block"` response when a violation is detected.
+The hook exits 0 and stays silent on clean edits. Set `GREENLIGHT_GUARDRAIL_BLOCK=1`
+to deny a proposed tool call (PreToolUse) or emit a block decision after it runs
+(PostToolUse, the default). Use `--report [PATH] [--json]` to summarize the audit
+log (default: .greenlight-guardrail.jsonl).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -1486,6 +1489,66 @@ def _check_full_js_inline_snapshots(repo_root: Path, rel_path: str) -> bool:
     return bool(Counter(old_snaps) - Counter(new_snaps))
 
 
+def _bash_removals(command: str) -> list[tuple[str, list[str]]]:
+    """Inspect direct removal commands without executing or expanding shell input."""
+    hits = []
+    for segment in _tokenize_shell_segments(command):
+        while segment and (_ENV_ASSIGN_RE.match(segment[0]) or segment[0] in {"env", "command", "sudo"}):
+            segment = segment[1:]
+        if not segment:
+            continue
+        exe, args = _clean_bin_name(segment[0]), segment[1:]
+        if exe == "git" and args[:1] == ["rm"]:
+            exe, args = "rm", args[1:]
+        if exe not in {"rm", "unlink", "mv"}:
+            continue
+
+        paths = []
+        options = True
+        target_dir = False
+        tokens = iter(args)
+        for token in tokens:
+            if options and token == "--":
+                options = False
+            elif options and token.startswith("-"):
+                if exe == "mv" and token in {"-t", "--target-directory"}:
+                    target_dir = True
+                    next(tokens, None)
+                elif exe == "mv" and token.startswith(("--target-directory=", "-t")):
+                    target_dir = True
+            else:
+                paths.append(token)
+        if exe == "mv" and not target_dir:
+            paths = paths[:-1]
+        for path in paths:
+            kind = classify_file(path)
+            if kind == "guardrail" and _allow_guardrail_edits():
+                continue
+            if kind in {"test", "snapshot", "guardrail"}:
+                label = "guardrail/hook" if kind == "guardrail" else kind
+                hits.append((path, [f"deleted {label} file"]))
+    return hits
+
+
+def _bash_result(
+    command: str,
+    c_hits: list[str],
+    f_hits: list[tuple[str, list[str]]],
+) -> tuple[str, str, list[str]] | None:
+    reminder = _format_bash_reminder(c_hits, f_hits)
+    if not reminder:
+        return None
+    flat_hits = list(c_hits)
+    targets: list[str] = []
+    for fp, hlist in f_hits:
+        targets.append(fp)
+        for h in hlist:
+            if h not in flat_hits:
+                flat_hits.append(h)
+    target = ", ".join(targets) if targets else command.strip()[:120]
+    return (reminder, target, flat_hits)
+
+
 def _check_bash_details(
     payload: dict[str, Any],
     tool_input: dict[str, Any],
@@ -1497,29 +1560,12 @@ def _check_bash_details(
 
     cmd_hits = _detect_bash_snapshot_update(command)
 
-    def _pack(
-        c_hits: list[str],
-        f_hits: list[tuple[str, list[str]]],
-    ) -> tuple[str, str, list[str]] | None:
-        reminder = _format_bash_reminder(c_hits, f_hits)
-        if not reminder:
-            return None
-        flat_hits = list(c_hits)
-        targets: list[str] = []
-        for fp, hlist in f_hits:
-            targets.append(fp)
-            for h in hlist:
-                if h not in flat_hits:
-                    flat_hits.append(h)
-        target = ", ".join(targets) if targets else command.strip()[:120]
-        return (reminder, target, flat_hits)
-
     raw_cwd = payload.get("cwd") or tool_input.get("cwd") or os.getcwd()
     if not isinstance(raw_cwd, str) or not raw_cwd:
         raw_cwd = os.getcwd()
     work_dir = Path(raw_cwd)
     if not work_dir.is_dir():
-        return _pack(cmd_hits, [])
+        return _bash_result(command, cmd_hits, [])
 
     try:
         top_proc = subprocess.run(
@@ -1529,9 +1575,9 @@ def _check_bash_details(
             timeout=5,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return _pack(cmd_hits, [])
+        return _bash_result(command, cmd_hits, [])
     if top_proc.returncode != 0 or not top_proc.stdout.strip():
-        return _pack(cmd_hits, [])
+        return _bash_result(command, cmd_hits, [])
     repo_root = Path(top_proc.stdout.strip())
 
     try:
@@ -1552,9 +1598,9 @@ def _check_bash_details(
             timeout=5,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return _pack(cmd_hits, [])
+        return _bash_result(command, cmd_hits, [])
     if status_proc.returncode != 0 or not status_proc.stdout:
-        return _pack(cmd_hits, [])
+        return _bash_result(command, cmd_hits, [])
 
     entries = _parse_git_status_z(status_proc.stdout)
     allow_guardrail = _allow_guardrail_edits()
@@ -1688,7 +1734,7 @@ def _check_bash_details(
         if hits:
             file_hits.append((rel_path, hits))
 
-    return _pack(cmd_hits, file_hits)
+    return _bash_result(command, cmd_hits, file_hits)
 
 
 def _read_text(path: Path) -> str | None:
@@ -1716,6 +1762,11 @@ def _evaluate_payload(payload: dict[str, Any]) -> tuple[str, str, list[str]] | N
         return None
 
     if tool_name == "Bash":
+        if payload.get("hook_event_name") == "PreToolUse":
+            command = tool_input.get("command")
+            if not isinstance(command, str):
+                return None
+            return _bash_result(command, _detect_bash_snapshot_update(command), _bash_removals(command))
         return _check_bash_details(payload, tool_input)
 
     file_path = tool_input.get("file_path") or tool_input.get("path") or ""
@@ -1734,7 +1785,32 @@ def _evaluate_payload(payload: dict[str, Any]) -> tuple[str, str, list[str]] | N
     if not pairs:
         return None
 
-    hits = _analyze_file_edits(file_path, kind, pairs, _read_text(Path(file_path)))
+    path = Path(file_path)
+    pre = payload.get("hook_event_name") == "PreToolUse"
+    if pre and not path.is_absolute():
+        path = Path(str(payload.get("cwd") or tool_input.get("cwd") or ".")) / path
+    full_text = _read_text(path)
+    if pre and tool_name in {"Edit", "MultiEdit", "Write"}:
+        before = full_text or ""
+        if tool_name == "Write":
+            full_text = pairs[0][1]
+        else:
+            full_text = before
+            edits = tool_input["edits"] if tool_name == "MultiEdit" else [tool_input]
+            for edit in edits:
+                if not isinstance(edit, dict) or not isinstance(edit.get("new_string"), str):
+                    continue
+                old = edit.get("old_string") or ""
+                if old and old not in full_text:
+                    # An unreadable file or unmatched edit still permits snippet checks.
+                    full_text = None
+                    break
+                count = -1 if old and edit.get("replace_all") else 1
+                full_text = full_text.replace(old, edit["new_string"], count)
+        if full_text is not None:
+            pairs = [(before, full_text)]
+
+    hits = _analyze_file_edits(file_path, kind, pairs, full_text)
     if not hits:
         return None
 
@@ -1787,7 +1863,54 @@ def _append_audit_log(
         pass
 
 
-def main(stdin_text: str | None = None) -> int:
+def _report(path: Path, as_json: bool) -> int:
+    groups: dict[str, Counter[str]] = {"hits": Counter(), "targets": Counter(), "tools": Counter()}
+    blocked = warned = 0
+    try:
+        with path.open("rb") as log:
+            for line in log:
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(event, dict) or not isinstance(event.get("blocked"), bool):
+                    continue
+                hits = event.get("hits")
+                if not isinstance(hits, list) or not all(isinstance(hit, str) for hit in hits):
+                    continue
+                if not all(isinstance(event.get(key), str) for key in ("target", "tool")):
+                    continue
+                groups["hits"].update(hits)
+                groups["targets"][event["target"]] += 1
+                groups["tools"][event["tool"]] += 1
+                if event["blocked"]:
+                    blocked += 1
+                else:
+                    warned += 1
+    except OSError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    if as_json:
+        print(json.dumps({"blocked": blocked, "warned": warned, **groups}, sort_keys=True))
+    else:
+        print(f"Blocked: {blocked}  Warned: {warned}")
+        for name, counts in groups.items():
+            print(name.title() + ":")
+            for label, count in counts.most_common():
+                print(f"  {count}  {label}")
+    return 0
+
+
+def main(stdin_text: str | None = None, argv: list[str] | None = None) -> int:
+    if argv:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--report", nargs="?", type=Path, const=Path(".greenlight-guardrail.jsonl"))
+        parser.add_argument("--json", action="store_true")
+        args = parser.parse_args(argv)
+        if args.report:
+            return _report(args.report, args.json)
+        parser.error("--json requires --report")
     try:
         raw = sys.stdin.read() if stdin_text is None else stdin_text
         if not raw or not raw.strip():
@@ -1817,7 +1940,13 @@ def main(stdin_text: str | None = None) -> int:
                     "additionalContext": reminder,
                 }
             }
-            if block_mode:
+            if payload.get("hook_event_name") == "PreToolUse":
+                specific = output["hookSpecificOutput"]
+                specific["hookEventName"] = "PreToolUse"
+                if block_mode:
+                    specific["permissionDecision"] = "deny"
+                    specific["permissionDecisionReason"] = specific.pop("additionalContext")
+            elif block_mode:
                 output["decision"] = "block"
                 output["reason"] = reminder
             print(json.dumps(output))
@@ -1827,4 +1956,4 @@ def main(stdin_text: str | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(argv=sys.argv[1:]))
