@@ -1070,7 +1070,16 @@ def parse_junit_xml_text(xml_text: str) -> dict[str, float]:
         except ValueError:
             dur = 0.0
         if file_attr:
-            nodeid = f"{file_attr.replace(chr(92), '/')}::{name}" if name else file_attr
+            path = file_attr.replace("\\", "/")
+            nodeid = f"{path}::{name}" if name else file_attr
+            # Pytest xunit1 includes the file even for methods. Keep the class
+            # path so same-named methods don't collapse into one duration.
+            if path.endswith(".py") and name:
+                module = path[:-3].replace("/", ".")
+                if classname.startswith(module + "."):
+                    classes = classname[len(module) + 1:].split(".")
+                    if all(part.isidentifier() for part in classes):
+                        nodeid = "::".join([path, *classes, name])
         else:
             nodeid = _testcase_to_nodeid(classname, name)
         if not nodeid:

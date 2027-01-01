@@ -3344,6 +3344,35 @@ jobs:
             self.assertIn("ci_history", gl_data)
             self.assertGreater(gl_data["scorecard"]["est_minutes_saved_per_pr"], 0)
 
+    def test_junit_file_keeps_pytest_classes_in_shard_durations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "junit.xml"
+            report.write_text(
+                r"""<testsuite>
+  <testcase file="tests/test_cart.py" classname="tests.test_cart.TestAdd" name="test_total" time="7"/>
+  <testcase file="tests\test_cart.py" classname="tests.test_cart.TestDrop" name="test_total" time="5"/>
+  <testcase file="tests/test_cart.py" classname="tests.test_cart.TestAdd" name="test_total" time="3"/>
+  <testcase file="tests/test_cart.py" classname="tests.test_cart" name="test_total" time="2"/>
+</testsuite>""",
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "durations.json"
+            result = ci_history.generate_durations_from_paths([report], output=output, shards=2)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {
+                "tests/test_cart.py::TestAdd::test_total": 7,
+                "tests/test_cart.py::TestDrop::test_total": 5,
+                "tests/test_cart.py::test_total": 2,
+            })
+            self.assertEqual(result["total_duration_s"], 14)
+            self.assertEqual(result["shard_simulation"]["shard_totals_s"], [7, 7])
+
+    def test_junit_file_ignores_unrelated_classnames(self) -> None:
+        durations = ci_history.parse_junit_xml_text("""<testsuite>
+  <testcase file="test_cart.py" classname="test_cart_extra.TestCart" name="test_total" time="1"/>
+  <testcase file="cart.js" classname="cart.TestCart" name="total" time="2"/>
+</testsuite>""")
+        self.assertEqual(durations, {"test_cart.py::test_total": 1, "cart.js::total": 2})
+
     def test_generate_durations_from_junit_xml_and_lpt_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
