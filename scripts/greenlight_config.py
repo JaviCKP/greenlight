@@ -38,6 +38,13 @@ def add_version_option(parser: argparse.ArgumentParser) -> None:
 
 def add_ignore_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--only-rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Report only selected rule IDs. Repeat the option or separate IDs with commas. Ignored rules stay excluded.",
+    )
+    parser.add_argument(
         "--ignore-rule",
         action="append",
         default=[],
@@ -50,6 +57,14 @@ def add_ignore_options(parser: argparse.ArgumentParser) -> None:
                        help="Save current findings as an audit baseline and exit.")
     group.add_argument("--audit-baseline", type=Path, metavar="PATH",
                        help="Report only findings beyond the audit baseline.")
+
+
+def _rule_ids(groups: list[str]) -> set[str]:
+    return {rule.strip() for group in groups for rule in group.split(",") if rule.strip()}
+
+
+def only_rules(args: argparse.Namespace) -> set[str] | None:
+    return _rule_ids(args.only_rule) if args.only_rule else None
 
 
 def _repository_rules(root: Path) -> tuple[set[str], str | None]:
@@ -126,7 +141,7 @@ def _load_baseline(path: Path) -> Baseline:
 
 
 def audit_options(root: Path, args: argparse.Namespace) -> tuple[set[str], Baseline | None] | None:
-    rules = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
+    rules = _rule_ids(args.ignore_rule)
     root = root if root.is_dir() else root.parent
     path = args.audit_baseline
     try:
@@ -156,11 +171,13 @@ def write_baseline(path: Path, **sections: dict) -> int:
 
 
 def apply_baseline(section: str, findings: list, baseline: Baseline | None,
-                   include_files: set[str] | None, ignore_rules: set[str] | None) -> dict[str, int]:
+                   include_files: set[str] | None, ignore_rules: set[str] | None,
+                   only_rules: set[str] | None = None) -> dict[str, int]:
     if baseline is None:
         return {}
     remaining = Counter({key: count for key, count in baseline.items()
                          if key[0] == section and (include_files is None or key[2] in include_files)
+                         and (only_rules is None or key[1] in only_rules)
                          and not (ignore_rules and key[1] in ignore_rules)})
     new = []
     for finding in findings:

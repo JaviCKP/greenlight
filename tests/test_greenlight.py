@@ -2109,6 +2109,8 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             if sys.version_info >= (3, 11):
                 self.assertEqual(run(greenlight), 1)
                 self.assertEqual(run(greenlight, "--ignore-rule", ",".join(ci_ids)), 0)
+                self.assertEqual(run(greenlight, "--only-rule", "fixed-sleep"), 0)
+                self.assertEqual(run(greenlight, "--only-rule", "fixed-sleep", "--no-config"), 1)
             else:
                 self.assertEqual(run(greenlight, "--no-config"), 1)
 
@@ -2145,6 +2147,76 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
         self.assertEqual(data["scorecard"]["grade"], "A")
         self.assertEqual(data["scorecard"]["score"], 100)
         self.assertFalse(data["scorecard"]["strict_fail"])
+
+    def test_only_rule_across_audit_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n", encoding="utf-8"
+            )
+            (root / "test_app.py").write_text(
+                "import time\nimport pytest\ndef test_app():\n"
+                '    time.sleep(1)\n    pytest.skip("fixture")\n', encoding="utf-8"
+            )
+
+            def invoke(module, *flags):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = module.main([tmp, "--json", "--strict", *flags])
+                return code, json.loads(output.getvalue())
+
+            ci_rule = "missing-timeout-minutes"
+            test_rule = "fixed-sleep"
+            for module in (audit_ci, audit_tests, greenlight):
+                for flags in (("--only-rule", ci_rule, "--only-rule", test_rule),
+                              ("--only-rule", f" {ci_rule}, , {test_rule} ")):
+                    with self.subTest(module=module.__name__, flags=flags):
+                        code, data = invoke(module, *flags)
+                        self.assertEqual(code, 1)
+                        if module is not audit_tests:
+                            ci = data["ci"] if module is greenlight else data
+                            self.assertEqual([f["rule"] for f in ci["findings"]], [ci_rule])
+                        if module is not audit_ci:
+                            tests = data["tests"] if module is greenlight else data
+                            self.assertEqual([f["rule"] for f in tests["findings"]], [test_rule])
+                            self.assertEqual(tests["counts_by_severity"]["info"], 0)
+
+                with self.subTest(module=module.__name__):
+                    code, data = invoke(module, "--only-rule", test_rule, "--ignore-rule", test_rule)
+                    self.assertEqual(code, 0)
+                    if module is greenlight:
+                        self.assertEqual(data["scorecard"]["score"], 100)
+                    else:
+                        self.assertEqual(data["finding_count"], 0)
+
+            flags = ("--only-rule", ci_rule, "--fail-on", "high")
+            code, data = invoke(greenlight, *flags, "--min-score", "98")
+            self.assertEqual(code, 0)
+            self.assertEqual(data["scorecard"]["score"], 98)
+            self.assertEqual(invoke(greenlight, *flags, "--min-score", "99")[0], 1)
+
+    def test_only_rule_limits_baseline_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+            baseline = root / "baseline.json"
+            baseline.write_text(json.dumps([
+                ["tests", "fixed-sleep", "test_app.py", "", 1],
+                ["ci", "missing-timeout-minutes", "old.yml", "test", 1],
+            ]), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = greenlight.main([tmp, "--strict", "--json", "--only-rule", "fixed-sleep",
+                                        "--audit-baseline", str(baseline)])
+            self.assertEqual(code, 0)
+            data = json.loads(output.getvalue())
+            self.assertEqual(data["suppressed_findings"], 1)
+            self.assertEqual(data["stale_baseline_entries"], 0)
 
     def test_ignore_rules_across_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

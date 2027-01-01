@@ -3282,6 +3282,7 @@ def _affected_workflows(
 
 
 def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
+               only_rules: set[str] | None = None,
                include_files: set[str] | None = None,
                baseline: greenlight_config.Baseline | None = None) -> dict[str, Any]:
     started = time.perf_counter()
@@ -3397,11 +3398,13 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
         )
 
     severity_rank = {"high": 0, "medium": 1, "low": 2}
+    if only_rules is not None:
+        findings = [finding for finding in findings if finding.rule in only_rules]
     if ignore_rules:
         findings = [finding for finding in findings if finding.rule not in ignore_rules]
     findings.sort(key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule))
 
-    stats = greenlight_config.apply_baseline("ci", findings, baseline, include_files, ignore_rules)
+    stats = greenlight_config.apply_baseline("ci", findings, baseline, include_files, ignore_rules, only_rules)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
         "root": str(root),
@@ -3565,7 +3568,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    data = audit_repo(target, ignore_rules=options[0], include_files=include_files, baseline=options[1])
+    data = audit_repo(target, ignore_rules=options[0], only_rules=greenlight_config.only_rules(args),
+                      include_files=include_files, baseline=options[1])
     if args.write_baseline is not None:
         return greenlight_config.write_baseline(args.write_baseline, ci=data)
     if args.changed_since is not None:

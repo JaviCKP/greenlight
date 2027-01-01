@@ -209,6 +209,13 @@ ones into structural invariants. Anything touching auth, RLS, ACL, schema or
 fail-closed behaviour is KEEP_STRICT, no exceptions.
 ```
 
+### Select audit rules
+
+To check just two rules, run `python scripts/greenlight.py . --only-rule ci-masked-failure,fixed-sleep`.
+All three audit commands accept comma-separated IDs or repeated `--only-rule` flags.
+Only selected findings count toward the score and exit status. Rules excluded by
+`--ignore-rule` or repository defaults stay excluded.
+
 ### Repository ignore rules
 
 On Python 3.11+, put shared audit defaults in `.greenlight.toml` at the repository root:
