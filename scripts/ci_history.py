@@ -1066,7 +1066,9 @@ def parse_junit_xml_text(xml_text: str) -> dict[str, float]:
         file_attr = tc.attrib.get("file", "")
         raw_time = tc.attrib.get("time", "0")
         try:
-            dur = max(0.0, float(raw_time))
+            dur = float(raw_time)
+            if not math.isfinite(dur) or dur < 0:
+                dur = 0.0
         except ValueError:
             dur = 0.0
         if file_attr:

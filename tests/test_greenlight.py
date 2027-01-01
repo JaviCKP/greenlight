@@ -3695,6 +3695,18 @@ jobs:
             self.assertIn("ci_history", gl_data)
             self.assertGreater(gl_data["scorecard"]["est_minutes_saved_per_pr"], 0)
 
+    def test_junit_nonfinite_times_keep_durations_json_valid(self) -> None:
+        durations = ci_history.parse_junit_xml_text("""<testsuite>
+  <testcase file="test_cart.py" name="test_add" time="INF"/>
+  <testcase file="test_cart.py" name="test_price" time="1e999"/>
+  <testcase file="test_cart.py" name="test_price" time="2.5"/>
+</testsuite>""")
+        json.dumps(durations, allow_nan=False)
+        self.assertEqual(durations, {
+            "test_cart.py::test_add": 0,
+            "test_cart.py::test_price": 2.5,
+        })
+
     def test_junit_without_file_keeps_nested_pytest_classes(self) -> None:
         durations = ci_history.parse_junit_xml_text("""<testsuite>
   <testcase classname="tests.test_cart.TestCart.TestTotals" name="test_price" time="3"/>
