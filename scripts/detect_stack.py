@@ -615,7 +615,7 @@ def _build_baseline_commands(
         )
         cmds["go"] = {
             "baseline": base,
-            "deep_profile": "go test -cpuprofile=cpu.out -memprofile=mem.out ./...",
+            "deep_profile": "go test -cpuprofile=cpu.out -memprofile=mem.out <slow_package>",
             "affected_pr": "go test ./...  # with GOCACHE warm (drop -count=1) to skip unchanged packages",
         }
 

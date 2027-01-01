@@ -505,6 +505,10 @@ class DetectStackTests(unittest.TestCase):
                 "skills/test-speed-audit/references/stacks/go-test.md",
                 go_data["references_to_load"],
             )
+            self.assertEqual(
+                go_data["baseline_commands"]["go"]["deep_profile"],
+                "go test -cpuprofile=cpu.out -memprofile=mem.out <slow_package>",
+            )
 
             rust_root = Path(tmp) / "rust_app"
             (rust_root / ".config").mkdir(parents=True)
