@@ -294,7 +294,7 @@ _RUST_ITEM_RE = re.compile(
 )
 
 
-def _mask_rust(text: str) -> str:
+def _mask_rust(text: str, *, fallback_on_unclosed_raw: bool = False) -> str:
     """Blank Rust comments, strings, raw strings and char/byte literals.
 
     Newlines and length are preserved, so offsets and line numbers in the
@@ -340,6 +340,9 @@ def _mask_rust(text: str) -> str:
         elif ch in ("r", "b") and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")) and (m := _RUST_RAW_STR_RE.match(text, i)):
             hashes = m.group(1)
             end = text.find('"' + hashes, m.end())
+            if end < 0 and fallback_on_unclosed_raw:
+                # Preserve the previous best-effort scan for incomplete Rust snippets.
+                return _strip_c_style_comments(text, blank_strings=True)
             j = n if end < 0 else end + 1 + len(hashes)
             blank(i, j); i = j
         elif ch == "'" or (ch == "b" and text[i + 1:i + 2] == "'"):
@@ -1201,12 +1204,12 @@ def _audit_js_ts_file(
 
 
 def _audit_fixed_sleeps(
-    rel_path: str, text: str, pattern: re.Pattern[str], message: str, fix: str
+    rel_path: str, text: str, pattern: re.Pattern[str], message: str, fix: str, *, rust: bool = False
 ) -> list[Finding]:
     # Avoid another lexical pass when the file has no potential sleep call.
     if not pattern.search(text):
         return []
-    code = _strip_c_style_comments(text, blank_strings=True)
+    code = _mask_rust(text, fallback_on_unclosed_raw=True) if rust else _strip_c_style_comments(text, blank_strings=True)
     return [
         Finding(rule="fixed-sleep", severity="high", file=rel_path, line=idx, message=message, fix=fix)
         for idx, line in enumerate(code.splitlines(), start=1)
@@ -1344,6 +1347,7 @@ def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
     findings = _audit_fixed_sleeps(
         rel_path, text, RUST_SLEEP_RE, "Fixed wait in a Rust test (`thread::sleep` or `tokio::time::sleep`).",
         "Use channels or condition-based waiting; for Tokio timer tests use a paused clock and advance it explicitly.",
+        rust=True,
     )
     findings.extend(_audit_vacuous(rel_path, text, "rs"))
 

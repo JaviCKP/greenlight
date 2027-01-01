@@ -1101,6 +1101,28 @@ class AuditTestsSuiteTests(unittest.TestCase):
             )
             self.assertTrue(all(f["fix"] for f in findings))
 
+    def test_fixed_sleep_rust_nested_comments_and_raw_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            body = (
+                '#[test]\nfn waits() {\n'
+                '    /* outer /* inner */ thread::sleep(d); */\n'
+                '    let example = r#"say "tokio::time::sleep(d)" here"#;\n'
+                '    std::thread::sleep(d);\n}\n'
+            )
+            (root / "tests" / "wait.rs").write_text(body, encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "lib.rs").write_text(
+                "fn production() { thread::sleep(d); }\n#[cfg(test)]\nmod tests {\n" + body + "}\n",
+                encoding="utf-8",
+            )
+            findings = audit_tests.audit_tests(root)["findings"]
+            self.assertCountEqual(
+                [(f["file"], f["line"]) for f in findings if f["rule"] == "fixed-sleep"],
+                [("tests/wait.rs", 5), ("src/lib.rs", 8)],
+            )
+
     def test_jvm_audit_handles_kotlin_and_junit4_ignore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
