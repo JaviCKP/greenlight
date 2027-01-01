@@ -628,36 +628,16 @@ def analyze_history(
             if jdur is not None:
                 run_billable_s += jdur
 
-        # Detect per-job multi-attempt flakes inside the same run (`filter=all`)
-        found_attempt_flake_in_run = False
+        # Keep every attempt for flake accounting, but only the latest for timing.
         for jname, jlist in jobs_by_name_in_run.items():
             # Sort attempts ascending
             jlist_sorted = sorted(jlist, key=lambda x: int(x.get("run_attempt") or 1))
-            failed_attempts_s = 0.0
-            had_fail = False
-            had_pass_after_fail = False
             for j in jlist_sorted:
                 jc = str(j.get("conclusion") or "").lower()
                 jd = _duration_s(j.get("started_at"), j.get("completed_at")) or 0.0
                 ja = int(j.get("run_attempt") or 1)
                 if jc in {"success", "failure"}:
                     job_sha_outcomes[(sha, jname)].append((ja, jc, jd))
-                if jc == "failure":
-                    had_fail = True
-                    failed_attempts_s += jd
-                elif jc == "success" and had_fail:
-                    had_pass_after_fail = True
-
-            if had_pass_after_fail:
-                found_attempt_flake_in_run = True
-                flaky_commits.add(sha)
-                wasted_m = failed_attempts_s / 60.0
-                flaky_wasted_minutes += wasted_m
-                entry = flaky_jobs.setdefault(
-                    jname, {"job": jname, "flaky_commits": 0, "wasted_minutes": 0.0}
-                )
-                entry["flaky_commits"] += 1
-                entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_m, 2)
 
             # Use the latest attempt of this job for p50/p95 duration & shard analysis
             latest_j = jlist_sorted[-1]
@@ -692,13 +672,6 @@ def analyze_history(
             rerun_to_green_runs.append(
                 {"run_id": rid, "head_sha": sha, "attempts": run_attempt}
             )
-            if not found_attempt_flake_in_run and sha not in flaky_commits:
-                flaky_commits.add(sha)
-                entry = flaky_jobs.setdefault(
-                    selected_wf or "workflow",
-                    {"job": selected_wf or "workflow", "flaky_commits": 0, "wasted_minutes": 0.0},
-                )
-                entry["flaky_commits"] += 1
 
         if run_billable_s == 0.0 and wall is not None:
             run_billable_s = wall
@@ -711,10 +684,9 @@ def analyze_history(
         if sha and conc in {"success", "failure"}:
             sha_run_outcomes[sha].append((run_attempt, conc, run_billable_s))
 
-    # Signal 3: Same SHA across multiple separate runs (failed then passed)
+    # Count each job once per SHA, whether it recovered on another attempt
+    # of the same run or in a separate run of the same commit.
     for (sha, jname), events in job_sha_outcomes.items():
-        if sha in flaky_commits:
-            continue
         has_fail = any(c == "failure" for _, c, _ in events)
         has_pass = any(c == "success" for _, c, _ in events)
         if has_fail and has_pass:
@@ -726,6 +698,17 @@ def analyze_history(
             )
             entry["flaky_commits"] += 1
             entry["wasted_minutes"] = round(entry["wasted_minutes"] + wasted_s / 60.0, 2)
+
+    # Only attribute a rerun to the workflow if job details did not explain it.
+    for rerun in rerun_to_green_runs:
+        sha = rerun["head_sha"]
+        if sha not in flaky_commits:
+            flaky_commits.add(sha)
+            wf_label = selected_wf or "workflow"
+            entry = flaky_jobs.setdefault(
+                wf_label, {"job": wf_label, "flaky_commits": 0, "wasted_minutes": 0.0}
+            )
+            entry["flaky_commits"] += 1
 
     for sha, events in sha_run_outcomes.items():
         if sha in flaky_commits:
