@@ -1052,14 +1052,13 @@ def _testcase_to_nodeid(classname: str, name: str) -> str:
     return f"{cls}::{tname}"
 
 
-def parse_junit_xml_text(xml_text: str) -> dict[str, float]:
+def parse_junit_xml_text(xml_text: str | bytes) -> dict[str, float]:
     """Parse a JUnit XML document and return {nodeid: duration_seconds}."""
     durations: dict[str, float] = {}
-    if "testcase" not in xml_text:
-        return durations
+    # Let ElementTree read the XML declaration or byte order mark before decoding.
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    except (ET.ParseError, LookupError, ValueError):
         return durations
 
     # ElementTree expands both default and prefixed namespaces to {uri}tag.
@@ -1141,8 +1140,7 @@ def generate_durations_from_paths(
     merged: dict[str, float] = {}
     parsed_files = 0
     for xf in xml_files:
-        text = xf.read_text(encoding="utf-8", errors="ignore")
-        parsed = parse_junit_xml_text(text)
+        parsed = parse_junit_xml_text(xf.read_bytes())
         if parsed:
             parsed_files += 1
             for k, v in parsed.items():
@@ -1208,8 +1206,7 @@ def generate_durations_from_main(
                 for member in zf.namelist():
                     if not member.lower().endswith(".xml"):
                         continue
-                    text = zf.read(member).decode("utf-8", errors="ignore")
-                    parsed = parse_junit_xml_text(text)
+                    parsed = parse_junit_xml_text(zf.read(member))
                     for k, v in parsed.items():
                         merged[k] = max(merged.get(k, 0.0), v)
             artifacts_used.append(str(art.get("name")))

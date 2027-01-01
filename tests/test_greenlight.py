@@ -3783,6 +3783,20 @@ jobs:
             ci_history.generate_durations_from_paths([report], output=output)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_a.py::test_a": 2.5})
 
+    def test_junit_declared_encoding_keeps_distinct_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.xml"
+            report.write_bytes((
+                '<?xml version="1.0" encoding="ISO-8859-1"?>'
+                '<testsuite><testcase file="test.py" name="test_caf" time="1"/>'
+                '<testcase file="test.py" name="test_café" time="2"/></testsuite>'
+            ).encode("iso-8859-1"))
+            output = Path(tmp) / "durations.json"
+            ci_history.generate_durations_from_paths([report], output=output)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {
+                "test.py::test_caf": 1.0, "test.py::test_café": 2.0,
+            })
+
     def test_junit_prefixed_artifact_keeps_durations(self) -> None:
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as zf:
@@ -3791,6 +3805,9 @@ jobs:
                 '<j:testcase file="test_b.py" name="test_b" time="3"/>'
                 '</j:testsuite>'
             ))
+            zf.writestr("utf16.xml", (
+                '<testsuite><testcase file="test_c.py" name="test_東京" time="4"/></testsuite>'
+            ).encode("utf-16"))
         responses = [
             {"workflow_runs": [{"id": 1}]},
             {"artifacts": [{"name": "junit", "archive_download_url": "archive"}]},
@@ -3799,7 +3816,9 @@ jobs:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ci_history, "_gh_api_get", side_effect=responses):
             output = Path(tmp) / "durations.json"
             ci_history.generate_durations_from_main("owner/repo", output=output)
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_b.py::test_b": 3.0})
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {
+                "test_b.py::test_b": 3.0, "test_c.py::test_東京": 4.0,
+            })
 
     def test_junit_file_keeps_pytest_classes_in_shard_durations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
