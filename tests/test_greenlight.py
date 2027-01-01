@@ -3424,6 +3424,42 @@ jobs:
 </testsuite>""")
         self.assertEqual(durations, {"test_cart.py::test_total": 1, "cart.js::total": 2})
 
+    def test_same_commit_counts_each_flaky_job_once(self) -> None:
+        def job(name, result, minutes, attempt=1):
+            return {
+                "name": name, "conclusion": result, "run_attempt": attempt,
+                "started_at": "2026-01-01T00:00:00Z",
+                "completed_at": f"2026-01-01T00:{minutes:02d}:00Z",
+            }
+
+        failed = {"id": 1, "head_sha": "abc", "name": "CI", "conclusion": "failure"}
+        passed = {"id": 2, "head_sha": "abc", "name": "CI", "conclusion": "success"}
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                first = [job("unit", "failure", 2), job("lint", "failure", 3)]
+                if retry:
+                    first.append(job("unit", "success", 1, attempt=2))
+                second = [job("lint", "success", 1), job("unit", "success", 1)]
+                data = ci_history.analyze_history({
+                    "runs": [passed, failed],
+                    "jobs_by_run": {"1": first, "2": second},
+                })
+                flakes = data["flakiness"]
+                self.assertEqual(flakes["flaky_commits"], 1)
+                self.assertEqual(flakes["flake_rate_pct"], 100.0)
+                self.assertEqual(flakes["wasted_minutes"], 5.0)
+                self.assertEqual(flakes["jobs"], [
+                    {"job": "lint", "flaky_commits": 1, "wasted_minutes": 3.0},
+                    {"job": "unit", "flaky_commits": 1, "wasted_minutes": 2.0},
+                ])
+
+    def test_rerun_without_job_details_still_counts_the_workflow(self) -> None:
+        run = {"id": 1, "head_sha": "abc", "name": "CI", "conclusion": "success", "run_attempt": 2}
+        flakes = ci_history.analyze_history({"runs": [run]})["flakiness"]
+        self.assertEqual(flakes["flaky_commits"], 1)
+        self.assertEqual(flakes["rerun_to_green_runs"], 1)
+        self.assertEqual(flakes["jobs"], [{"job": "CI", "flaky_commits": 1, "wasted_minutes": 0.0}])
+
     def test_generate_durations_from_junit_xml_and_lpt_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
