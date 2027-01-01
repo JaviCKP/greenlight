@@ -363,10 +363,12 @@ def detect_repo(root: Path) -> dict[str, Any]:
 
 
 _TOML_DESCRIPTION_RE = re.compile(
-    r'''(?ms)^[ \t]*description[ \t]*=[ \t]*(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|'[^'\n]*')'''
+    r'''(?ms)^[ \t]*(?:description|"description"|'description')[ \t]*=[ \t]*'''
+    r'''(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|'[^'\n]*')'''
 )
 _TOML_KEYWORDS_RE = re.compile(
-    r"""(?ms)^[ \t]*keywords[ \t]*=[ \t]*\[(?:[ \t\r\n,]|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#[^\n]*)*\]"""
+    r"""(?ms)^[ \t]*(?:keywords|"keywords"|'keywords')[ \t]*=[ \t]*"""
+    r"""\[(?:[ \t\r\n,]|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#[^\n]*)*\]"""
 )
 _JSON_KEYWORDS_RE = re.compile(
     r"""(?s)"keywords"\s*:\s*\[(?:[\s,]|"(?:\\.|[^"\\])*")*\]"""
