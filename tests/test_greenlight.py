@@ -6931,6 +6931,8 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
             "import { setTimeout as sleep } from 'node:timers/promises';\nawait sleep(500);",
             "import { setTimeout } from 'timers/promises';\nawait setTimeout(250);",
             "const tp = require('node:timers/promises');\nawait tp.setTimeout(500);",
+            "const example = 'vi.useFakeTimers()';\nawait new Promise(r => setTimeout(r, 500));",
+            "// jest.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
         )
         clean = (
             "await new Promise(r => setTimeout(r, 0));",
