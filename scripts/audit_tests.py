@@ -248,6 +248,14 @@ def _safe_read(path: Path) -> str:
 _RUST_CFG_TEST_RE = re.compile(
     r"#\s*\[\s*cfg\s*\(\s*(?:test\b|all\s*\([^)]*\btest\b)"
 )
+_RUST_RAW_STR_RE = re.compile(r'b?r(#*)"')
+_RUST_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+)
+_RUST_ITEM_RE = re.compile(
+    r"(?:\s|#\s*\[[^\]]*\]|\b(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+\w+)?)\b)*"
+    r"\b(?:mod|fn)\b[^;{]*"
+)
 
 
 def _mask_rust(text: str) -> str:
@@ -266,6 +274,7 @@ def _mask_rust(text: str) -> str:
                 out[j] = " "
 
     while i < n:
+        ch = text[i]
         two = text[i:i + 2]
         if two == "//":
             j = text.find("\n", i)
@@ -281,9 +290,9 @@ def _mask_rust(text: str) -> str:
                 else:
                     j += 1
             blank(i, j); i = j
-        elif text[i] == '"' or (text[i] == "b" and text[i + 1:i + 2] == '"'
-                                and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
-            j = i + 2 if text[i] == "b" else i + 1
+        elif ch == '"' or (ch == "b" and text[i + 1:i + 2] == '"'
+                           and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
+            j = i + 2 if ch == "b" else i + 1
             while j < n:
                 if text[j] == "\\":
                     j += 2
@@ -292,25 +301,22 @@ def _mask_rust(text: str) -> str:
                 else:
                     j += 1
             blank(i, j); i = j
-        else:
-            m = re.match(r"(?:b?r)(#+)\"", text[i:]) or re.match(r"(?:b?r)\"", text[i:])
-            prev_ok = not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))
-            if m and prev_ok:
-                hashes = m.group(1) if m.lastindex else ""
-                end = text.find('"' + hashes, i + m.end())
-                j = n if end < 0 else end + 1 + len(hashes)
-                blank(i, j); i = j
-            elif text[i] == "'" or (text[i] == "b" and text[i + 1:i + 2] == "'"):
-                # Char/byte literal ('{', '\\n', b'x') vs lifetime ('a, 'static):
-                # a literal closes with a quote after one char or an escape.
-                start = i + 1 if text[i] == "b" else i
-                m2 = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'", text[start:])
-                if m2:
-                    blank(i, start + m2.end()); i = start + m2.end()
-                else:
-                    i += 1
+        elif ch in ("r", "b") and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")) and (m := _RUST_RAW_STR_RE.match(text, i)):
+            hashes = m.group(1)
+            end = text.find('"' + hashes, m.end())
+            j = n if end < 0 else end + 1 + len(hashes)
+            blank(i, j); i = j
+        elif ch == "'" or (ch == "b" and text[i + 1:i + 2] == "'"):
+            # Char/byte literal ('{', '\\n', b'x') vs lifetime ('a, 'static):
+            # a literal closes with a quote after one char or an escape.
+            start = i + 1 if ch == "b" else i
+            m2 = _RUST_CHAR_LIT_RE.match(text, start)
+            if m2:
+                blank(i, m2.end()); i = m2.end()
             else:
                 i += 1
+        else:
+            i += 1
     return "".join(out)
 
 
@@ -321,6 +327,8 @@ def extract_rust_cfg_test_spans(text: str) -> list[tuple[int, str]]:
     to the brace-balanced end of the item it annotates; a `mod x;` without a
     body has no span. Spans nested inside another span are not repeated.
     """
+    if "cfg" not in text or "test" not in text:
+        return []
     masked = _mask_rust(text)
     spans: list[tuple[int, str]] = []
     covered_until = -1
@@ -338,10 +346,7 @@ def extract_rust_cfg_test_spans(text: str) -> list[tuple[int, str]]:
                 if depth == 0:
                     j += 1; break
             j += 1
-        item = re.compile(
-            r"(?:\s|#\s*\[[^\]]*\]|\b(?:pub(?:\s*\([^)]*\))?|async|unsafe|const|extern(?:\s+\w+)?)\b)*"
-            r"\b(?:mod|fn)\b[^;{]*"
-        ).match(masked, j)
+        item = _RUST_ITEM_RE.match(masked, j)
         if not item or item.end() >= len(masked) or masked[item.end()] != "{":
             continue
         depth, k = 0, item.end()
@@ -363,7 +368,6 @@ def rust_cfg_test_masked(text: str) -> str | None:
 
     Line numbers match the original. None when there is no span.
     """
-    masked = _mask_rust(text)
     spans = extract_rust_cfg_test_spans(text)
     if not spans:
         return None
