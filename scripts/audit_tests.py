@@ -1347,7 +1347,8 @@ def detect_vitest_browser_mode(root: Path) -> bool:
 
 
 def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
-                include_files: set[str] | None = None) -> dict[str, Any]:
+                include_files: set[str] | None = None,
+                baseline: greenlight_config.Baseline | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     root, test_files = _collect_test_files(target, include_files)
     vitest_browser_mode = detect_vitest_browser_mode(root)
@@ -1403,6 +1404,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
         key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule)
     )
 
+    stats = greenlight_config.apply_baseline("tests", findings, baseline, include_files, ignore_rules)
     counts = {"high": 0, "medium": 0, "info": 0}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
@@ -1420,6 +1422,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
         "root": str(root),
         "files_scanned": len(test_files),
         "scanned_by_stack": scanned_by_stack,
+        **stats,
         "finding_count": len(findings),
         "counts_by_severity": counts,
         "findings": [asdict(f) for f in findings],
@@ -1442,6 +1445,8 @@ def format_report(data: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Greenlight Test Suite Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
+    if "suppressed_findings" in data:
+        lines.append(greenlight_config.baseline_summary(data))
     if "changed_since" in data:
         lines.append(f"Changed since: {data['changed_since']}")
 
@@ -1558,8 +1563,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: target path not found: {target}", file=sys.stderr)
         return 2
 
-    ignored = greenlight_config.ignore_rules(target, args)
-    if ignored is None:
+    options = greenlight_config.audit_options(target, args)
+    if options is None:
         return 2
     try:
         include_files = (greenlight_config.changed_files(target, args.changed_since)
@@ -1567,7 +1572,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    data = audit_tests(target, ignore_rules=ignored, include_files=include_files)
+    data = audit_tests(target, ignore_rules=options[0], include_files=include_files, baseline=options[1])
+    if args.write_baseline is not None:
+        return greenlight_config.write_baseline(args.write_baseline, tests=data)
     if args.changed_since is not None:
         data["changed_since"] = args.changed_since
     if args.json:

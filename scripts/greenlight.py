@@ -466,6 +466,7 @@ def run_audit(
     target: Path,
     *,
     ignore_rules: set[str] | None = None,
+    baseline: greenlight_config.Baseline | None = None,
     include_files: set[str] | None = None,
     changed_since: str | None = None,
     with_history: bool = False,
@@ -479,8 +480,8 @@ def run_audit(
     root = target.resolve()
 
     stack_data = detect_stack.detect_repo(root)
-    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules, include_files=include_files)
-    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules, include_files=include_files)
+    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules, include_files=include_files, baseline=baseline)
+    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules, include_files=include_files, baseline=baseline)
 
     history_data: dict[str, Any] | None = None
     history_error: str | None = None
@@ -523,6 +524,9 @@ def run_audit(
         "ci": ci_data,
         "tests": test_data,
     }
+    if baseline is not None:
+        for field in ("suppressed_findings", "stale_baseline_entries"):
+            result[field] = ci_data[field] + test_data[field]
     if changed_since is not None:
         result["changed_since"] = changed_since
     if history_data is not None:
@@ -537,6 +541,7 @@ def format_summary(data: dict[str, Any]) -> str:
     return (
         f"Greenlight Audit | Grade {sc['grade']} ({sc['score']}/100) | "
         f"CI {sc['ci_findings']} | Tests {sc['test_findings']} | {data['elapsed_ms']}ms"
+        + (f" | {greenlight_config.baseline_summary(data)}" if "suppressed_findings" in data else "")
         + (f" | Changed since: {data['changed_since']}" if "changed_since" in data else "")
     )
 
@@ -552,6 +557,8 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
         f"Greenlight Audit | Grade {sc['grade']} ({sc['score']}/100 | CI {sc['ci_score']}, Tests {sc['test_score']}) | {data['elapsed_ms']}ms"
     )
     lines.append(f"Target: {data['root']}")
+    if "suppressed_findings" in data:
+        lines.append(greenlight_config.baseline_summary(data))
     if "changed_since" in data:
         lines.append(f"Changed since: {data['changed_since']}")
     lines.append("")
@@ -685,6 +692,8 @@ def format_markdown(data: dict[str, Any], *, top: int = 10) -> str:
         "",
         f"CI findings: {sc['ci_findings']} · Test findings: {sc['test_findings']}",
     ]
+    if "suppressed_findings" in data:
+        lines.extend(["", greenlight_config.baseline_summary(data)])
     if "changed_since" in data:
         lines.extend(["", f"Changed since: {cell(data['changed_since'])}"])
     if not sc["ci_findings"] and not sc["test_findings"]:
@@ -903,8 +912,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
             return 2
 
-        ignored = greenlight_config.ignore_rules(target, args)
-        if ignored is None:
+        options = greenlight_config.audit_options(target, args)
+        if options is None:
             return 2
         try:
             include_files = (greenlight_config.changed_files(target, args.changed_since)
@@ -914,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         data = run_audit(
             target,
-            ignore_rules=ignored,
+            ignore_rules=options[0], baseline=options[1],
             include_files=include_files,
             changed_since=args.changed_since,
             with_history=args.with_history,
@@ -941,12 +950,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
 
-            ignored = greenlight_config.ignore_rules(tmp_dir, args)
-            if ignored is None:
+            options = greenlight_config.audit_options(tmp_dir, args)
+            if options is None:
                 return 2
             data = run_audit(
                 tmp_dir,
-                ignore_rules=ignored,
+                ignore_rules=options[0], baseline=options[1],
                 with_history=args.with_history,
                 history_json=hist_path,
                 repo=args.repo or repo_slug,
@@ -963,6 +972,8 @@ def main(argv: list[str] | None = None) -> int:
                     time.sleep(0.05)
             else:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+    if args.write_baseline is not None:
+        return greenlight_config.write_baseline(args.write_baseline, ci=data["ci"], tests=data["tests"])
     if args.format == "json":
         report = json.dumps(data, indent=2)
     elif args.format == "sarif":

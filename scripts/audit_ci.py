@@ -3093,7 +3093,8 @@ def _affected_workflows(
 
 
 def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
-               include_files: set[str] | None = None) -> dict[str, Any]:
+               include_files: set[str] | None = None,
+               baseline: greenlight_config.Baseline | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
     workflows_dir = root / ".github" / "workflows"
@@ -3201,6 +3202,7 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
         findings = [finding for finding in findings if finding.rule not in ignore_rules]
     findings.sort(key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule))
 
+    stats = greenlight_config.apply_baseline("ci", findings, baseline, include_files, ignore_rules)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
         "root": str(root),
@@ -3210,6 +3212,7 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
         "gitlab_opaque_includes": gitlab_opaque_includes,
         "circleci_scanned": circleci_scanned,
         "dockerfiles_scanned": dockerfiles_scanned,
+        **stats,
         "finding_count": len(findings),
         "findings": [asdict(f) for f in findings],
         "elapsed_ms": elapsed_ms,
@@ -3220,6 +3223,8 @@ def format_report(data: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Greenlight CI Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
+    if "suppressed_findings" in data:
+        lines.append(greenlight_config.baseline_summary(data))
     if "changed_since" in data:
         lines.append(f"Changed since: {data['changed_since']}")
     scanned = data["workflows_scanned"]
@@ -3349,8 +3354,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: target directory not found: {target}", file=sys.stderr)
         return 2
 
-    ignored = greenlight_config.ignore_rules(target, args)
-    if ignored is None:
+    options = greenlight_config.audit_options(target, args)
+    if options is None:
         return 2
     try:
         include_files = (greenlight_config.changed_files(target, args.changed_since)
@@ -3358,7 +3363,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    data = audit_repo(target, ignore_rules=ignored, include_files=include_files)
+    data = audit_repo(target, ignore_rules=options[0], include_files=include_files, baseline=options[1])
+    if args.write_baseline is not None:
+        return greenlight_config.write_baseline(args.write_baseline, ci=data)
     if args.changed_since is not None:
         data["changed_since"] = args.changed_since
     if args.json:

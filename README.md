@@ -223,6 +223,26 @@ rules with any `--ignore-rule` flags. Use `--no-config` to audit without
 repository defaults, for example when checking an untrusted pull request
 or running on Python 3.10 without the standard library TOML parser.
 
+### Adopt strict mode with existing findings
+
+Run these commands from the repository root. Review and commit the generated file.
+
+```sh
+python scripts/greenlight.py . --write-baseline .greenlight-audit-baseline.json
+python scripts/greenlight.py . --audit-baseline .greenlight-audit-baseline.json --strict
+```
+
+Each sorted JSON row records `[section, rule, file, job, count]`. Moving lines
+keeps a match. An extra occurrence in the same job still counts as new.
+Check the suppressed and stale counts before refreshing the file. Rewriting
+it accepts **all** current findings after rule and file filters. The standalone
+audits accept both flags and write only their own section.
+
+To use the file by default, add `baseline = ".greenlight-audit-baseline.json"`
+to the settings above. Use a repository-relative path without symlinks.
+An explicit baseline flag overrides this setting. Keep this file separate
+from the integrity check's `.greenlight-baseline.json`.
+
 ## What's in it
 
 ### Commands
