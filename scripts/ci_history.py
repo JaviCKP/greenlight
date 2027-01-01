@@ -1055,12 +1055,19 @@ def _testcase_to_nodeid(classname: str, name: str) -> str:
 def parse_junit_xml_text(xml_text: str) -> dict[str, float]:
     """Parse a JUnit XML document and return {nodeid: duration_seconds}."""
     durations: dict[str, float] = {}
+    if "testcase" not in xml_text:
+        return durations
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return durations
 
-    for tc in root.iter("testcase"):
+    # ElementTree expands both default and prefixed namespaces to {uri}tag.
+    namespace = root.tag[:root.tag.rfind("}") + 1]
+    tags = {"testcase", namespace + "testcase"}
+    for tc in root.iter():
+        if tc.tag not in tags:
+            continue
         name = tc.attrib.get("name", "")
         classname = tc.attrib.get("classname", "")
         file_attr = tc.attrib.get("file", "")
@@ -1133,8 +1140,6 @@ def generate_durations_from_paths(
     parsed_files = 0
     for xf in xml_files:
         text = xf.read_text(encoding="utf-8", errors="ignore")
-        if "<testcase" not in text:
-            continue
         parsed = parse_junit_xml_text(text)
         if parsed:
             parsed_files += 1
@@ -1202,8 +1207,6 @@ def generate_durations_from_main(
                     if not member.lower().endswith(".xml"):
                         continue
                     text = zf.read(member).decode("utf-8", errors="ignore")
-                    if "<testcase" not in text:
-                        continue
                     parsed = parse_junit_xml_text(text)
                     for k, v in parsed.items():
                         merged[k] = max(merged.get(k, 0.0), v)
