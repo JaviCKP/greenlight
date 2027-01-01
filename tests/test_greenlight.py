@@ -1239,6 +1239,49 @@ class AuditTestsSuiteTests(unittest.TestCase):
             )
             self.assertTrue(all(f["fix"] for f in findings))
 
+    def test_rust_integration_targets_keep_their_directory_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").touch()
+            tests = root / "tests"
+            tests.mkdir()
+            path = tests / "cart.rs"
+            path.write_text(
+                "#[test]\nfn waits() { std::thread::sleep(std::time::Duration::ZERO); }\n",
+                encoding="utf-8",
+            )
+            for target in (path, tests):
+                with self.subTest(target=target):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        rc = audit_tests.main([str(target), "--json", "--strict"])
+                    self.assertEqual(rc, 1)
+                    data = json.loads(output.getvalue())
+                    self.assertEqual(data["scanned_by_stack"]["rust"], 1)
+                    self.assertEqual([(f["file"], f["line"]) for f in data["findings"]], [("cart.rs", 2)])
+
+            # An inline module must not hide tests outside it in an integration test.
+            with path.open("a", encoding="utf-8") as out:
+                out.write("#[cfg(test)]\nmod extra {\n    #[ignore]\n    #[test] fn slow() {}\n}\n")
+            self.assertCountEqual([f["rule"] for f in audit_tests.audit_tests(path)["findings"]],
+                                  ["fixed-sleep", "skipped-test"])
+
+    def test_rust_integration_targets_stop_at_the_project_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tests"
+            (root / "src").mkdir(parents=True)
+            crate = root / "nested"
+            crate.mkdir()
+            (crate / "Cargo.toml").touch()
+            (crate / "build.rs").write_text("fn main() { thread::sleep(d); }\n", encoding="utf-8")
+            self.assertEqual(audit_tests.audit_tests(root)["files_scanned"], 0)
+
+            (root / "Cargo.toml").touch()
+            for path in (root / "build.rs", root / "src" / "lib.rs"):
+                path.write_text("fn work() { thread::sleep(d); }\n", encoding="utf-8")
+                self.assertEqual(audit_tests.audit_tests(path)["files_scanned"], 0)
+            self.assertEqual(audit_tests.audit_tests(root)["files_scanned"], 0)
+
     def test_fixed_sleep_rust_nested_comments_and_raw_strings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
