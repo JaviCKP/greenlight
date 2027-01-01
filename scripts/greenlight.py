@@ -472,6 +472,7 @@ def run_audit(
     target: Path,
     *,
     ignore_rules: set[str] | None = None,
+    only_rules: set[str] | None = None,
     baseline: greenlight_config.Baseline | None = None,
     include_files: set[str] | None = None,
     changed_since: str | None = None,
@@ -486,8 +487,10 @@ def run_audit(
     root = target.resolve()
 
     stack_data = detect_stack.detect_repo(root)
-    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules, include_files=include_files, baseline=baseline)
-    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules, include_files=include_files, baseline=baseline)
+    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules, only_rules=only_rules,
+                                  include_files=include_files, baseline=baseline)
+    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules, only_rules=only_rules,
+                                        include_files=include_files, baseline=baseline)
 
     history_data: dict[str, Any] | None = None
     history_error: str | None = None
@@ -904,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     target = Path(args.path)
+    only_rules = greenlight_config.only_rules(args)
     hist_path = Path(args.history_json) if args.history_json else None
 
     try:
@@ -930,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         data = run_audit(
             target,
-            ignore_rules=options[0], baseline=options[1],
+            ignore_rules=options[0], only_rules=only_rules, baseline=options[1],
             include_files=include_files,
             changed_since=args.changed_since,
             with_history=args.with_history,
@@ -962,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             data = run_audit(
                 tmp_dir,
-                ignore_rules=options[0], baseline=options[1],
+                ignore_rules=options[0], only_rules=only_rules, baseline=options[1],
                 with_history=args.with_history,
                 history_json=hist_path,
                 repo=args.repo or repo_slug,
