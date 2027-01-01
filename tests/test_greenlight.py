@@ -3424,6 +3424,33 @@ jobs:
 </testsuite>""")
         self.assertEqual(durations, {"test_cart.py::test_total": 1, "cart.js::total": 2})
 
+    def test_lpt_distinguishes_empty_shards_from_short_tests(self) -> None:
+        for durations, ratio, balanced in (
+            ({"slow": 42, "fast": 0.01}, 4200.0, False),
+            ({"slow": 0.005, "fast": 0.004}, 1.25, True),
+            ({"slow": 42}, None, False),
+            ({"a": 0, "b": 0}, 1.0, True),
+        ):
+            with self.subTest(durations=durations):
+                sim = ci_history.simulate_lpt_shards(durations, 2)
+                self.assertEqual(sim["max_min_ratio"], ratio)
+                self.assertEqual(sim["balanced"], balanced)
+
+    def test_lpt_reports_an_idle_shard_in_text_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = Path(tmp) / "report.xml"
+            xml.write_text('<testsuite><testcase name="test_a" time="42"/></testsuite>', encoding="utf-8")
+            args = ["--generate-durations", "--junit", str(xml), "--shards", "2",
+                    "--output", str(Path(tmp) / "durations.json")]
+            with redirect_stdout(io.StringIO()) as text:
+                self.assertEqual(ci_history.main(args), 0)
+            self.assertIn("ratio N/A — SKEWED", text.getvalue())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(ci_history.main([*args, "--json"]), 0)
+            sim = json.loads(output.getvalue())["shard_simulation"]
+            self.assertIsNone(sim["max_min_ratio"])
+            self.assertFalse(sim["balanced"])
+
     def test_generate_durations_from_junit_xml_and_lpt_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

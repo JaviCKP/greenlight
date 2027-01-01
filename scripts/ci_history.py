@@ -1099,7 +1099,11 @@ def simulate_lpt_shards(durations: dict[str, float], shards: int) -> dict[str, A
         counts[idx] += 1
     slowest = max(loads) if loads else 0.0
     fastest = min(loads) if loads else 0.0
-    ratio = round(slowest / fastest, 2) if fastest > 0.01 else 1.0
+    if fastest > 0:
+        ratio = round(slowest / fastest, 2)
+    else:
+        # No finite ratio exists when only some shards have work.
+        ratio = None if slowest > 0 else 1.0
     return {
         "shards": k,
         "shard_totals_s": [round(x, 2) for x in loads],
@@ -1107,7 +1111,7 @@ def simulate_lpt_shards(durations: dict[str, float], shards: int) -> dict[str, A
         "slowest_s": round(slowest, 2),
         "fastest_s": round(fastest, 2),
         "max_min_ratio": ratio,
-        "balanced": ratio <= 1.25,
+        "balanced": ratio is not None and ratio <= 1.25,
     }
 
 
@@ -1464,12 +1468,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             sim = res["shard_simulation"]
+            ratio = sim["max_min_ratio"]
+            ratio_text = "N/A" if ratio is None else f"{ratio}x"
             print(
                 f"Generated {res['output']} ({res['tests_recorded']} tests, total {_fmt_dur(res['total_duration_s'])})"
             )
             print(
                 f"LPT {sim['shards']}-shard simulation: slowest {_fmt_dur(sim['slowest_s'])} vs "
-                f"fastest {_fmt_dur(sim['fastest_s'])} (ratio {sim['max_min_ratio']}x — {'BALANCED' if sim['balanced'] else 'SKEWED'})"
+                f"fastest {_fmt_dur(sim['fastest_s'])} (ratio {ratio_text} — {'BALANCED' if sim['balanced'] else 'SKEWED'})"
             )
         return 0
 
