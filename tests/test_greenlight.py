@@ -402,6 +402,37 @@ class DetectStackTests(unittest.TestCase):
             (root / "requirements-dev.txt").write_text("uv>=0.5\n", encoding="utf-8")
             self.assertIn("uv", detect_stack.detect_repo(root)["runners"])
 
+    def test_jest_baseline_and_profile_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                '{"devDependencies": {"jest": "^30.0.0"}}', encoding="utf-8"
+            )
+
+            def commands() -> dict[str, str]:
+                return detect_stack.detect_repo(root)["baseline_commands"]["typescript-js"]
+
+            self.assertEqual(commands(), {
+                "baseline": "npx jest --verbose",
+                "deep_profile": "npx jest --runInBand --logHeapUsage --runTestsByPath <slow_file>",
+                "affected_pr": "npx jest --changedSince=origin/main",
+            })
+            for config, affected in (
+                ("turbo.json", "npx turbo run test --affected"),
+                ("nx.json", "npx nx affected -t test"),
+            ):
+                with self.subTest(config=config):
+                    (root / config).write_text("{}", encoding="utf-8")
+                    result = commands()
+                    self.assertEqual(result["baseline"], "npx jest --verbose")
+                    self.assertEqual(result["affected_pr"], affected)
+                    (root / config).unlink()
+
+            (root / "bun.lock").touch()
+            self.assertEqual(commands()["baseline"], "bun test")
+            (root / "vitest.config.ts").touch()
+            self.assertEqual(commands()["baseline"], "npx vitest run --reporter=verbose")
+
     def test_typescript_vitest_oxlint_tsgo_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

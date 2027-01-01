@@ -562,11 +562,13 @@ def _build_baseline_commands(
                 "deep_profile": "bun test --timeout 10000 <slow_file>",
                 "affected_pr": affected,
             }
-        elif (
-            "node_test" in runners
-            and "vitest" not in runners
-            and "jest" not in runners
-        ):
+        elif "jest" in runners and "vitest" not in runners:
+            cmds["typescript-js"] = {
+                "baseline": "npx jest --verbose",
+                "deep_profile": "npx jest --runInBand --logHeapUsage --runTestsByPath <slow_file>",
+                "affected_pr": affected,
+            }
+        elif "node_test" in runners and "vitest" not in runners:
             node_affected = (
                 affected
                 if ("turbo" in runners or "nx" in runners)
