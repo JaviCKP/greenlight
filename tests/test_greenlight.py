@@ -554,10 +554,16 @@ jobs:
     steps:
       - uses: actions/upload-artifact@v7
 """
+        ordinary_jobs = ("check", "upload", "merge", "dist")
+        for job in ordinary_jobs:
+            workflow += (
+                f"  {job}:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - uses: actions/upload-artifact@v7\n"
+            )
         triggers = {
-            "published": "on: release",
-            "tagged": "on:\n  push:\n    tags: ['v*']",
-            "nightly": "on:\n  schedule:\n    - cron: '0 0 * * *'",
+            "case-one": "on: release",
+            "case-two": "on:\n  push:\n    tags: ['v*']",
+            "case-three": "on:\n  schedule:\n    - cron: '0 0 * * *'",
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -574,7 +580,7 @@ jobs:
             )
             for name, trigger in triggers.items():
                 (workflows / f"{name}.yml").write_text(
-                    trigger + "\njobs:\n  upload:\n    runs-on: ubuntu-latest\n"
+                    trigger + "\njobs:\n  verify:\n    runs-on: ubuntu-latest\n"
                     "    steps:\n      - uses: actions/upload-artifact@v7\n",
                     encoding="utf-8",
                 )
@@ -589,11 +595,21 @@ jobs:
                 sorted([
                     (".github/workflows/ci.yml", "uploads", line, "low")
                     for line in direct_lines
-                ] + [(".github/workflows/ci.yml", "composite", lines.index("  composite:") + 1, "low")]),
+                ] + [(".github/workflows/ci.yml", "composite", lines.index("  composite:") + 1, "low")]
+                + [(".github/workflows/ci.yml", job, lines.index(f"  {job}:") + 4, "low")
+                   for job in ordinary_jobs]),
             )
             for finding in findings:
                 self.assertIn("retention-days: 7", finding["fix"])
                 self.assertIn("retention-days: 1", finding["fix"])
+            opportunities = ci_history._build_impact_ranked_opportunities(
+                repo_root=root, runs_count=1, cancelled_minutes=0,
+                flaky_jobs=[], shard_imbalance=[], job_stats={}, step_durations_by_job={},
+            )
+            retention = [item for item in opportunities if item["rule"] == rule]
+            self.assertEqual(len(retention), len(findings))
+            for item in retention:
+                self.assertEqual(item["est_minutes_saved_per_pr"], 0.0)
         self.assertEqual(audit_ci.RULE_CATALOG[rule][0], "low")
         self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
 

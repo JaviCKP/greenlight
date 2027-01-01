@@ -2031,8 +2031,12 @@ def _audit_job_caches_and_footguns(
                     )
                 )
 
-    # Artifacts from routine CI runs rarely need release-length retention.
-    if not is_release_job:
+    # Gates and aggregation jobs can upload routine CI artifacts too. Only
+    # skip non-CI workflows and jobs explicitly named for release operations.
+    release_artifact_job = bool(re.search(
+        r"(?:^|[-_ ])(?:release|publish|deploy|sign|promote|tag)(?:$|[-_ ])", job_label, re.I,
+    ))
+    if not non_ci and not release_artifact_job:
         for step in expanded_steps:
             if step.uses.lower().split("@", 1)[0] != "actions/upload-artifact":
                 continue

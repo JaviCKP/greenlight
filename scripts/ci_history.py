@@ -993,6 +993,8 @@ def _build_impact_ranked_opportunities(
                 est_m = round((jst["phases_p50_s"]["setup"] * 0.5) / 60.0, 2) if (jst and jst["phases_p50_s"]["setup"] > 0) else 1.0
             elif rule == "missing-paths-filter":
                 est_m = round((wall_p50_s * 0.4) / 60.0, 2) if wall_p50_s > 0 else 2.0
+            elif rule == "upload-artifact-missing-retention":
+                est_m = 0.0  # Retention affects storage, not the run duration.
             else:
                 est_m = 0.5 if f["severity"] == "high" else (0.25 if f["severity"] == "medium" else 0.1)
 
