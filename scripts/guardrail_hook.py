@@ -1337,6 +1337,14 @@ def _analyze_file_edits(
             old_code, new_code = old_s, new_s
             if lang == "py":
                 old_code, new_code = audit._python_code(old_s), audit._python_code(new_s)
+            if lang in audit.DEBUG_TRAP_RE:
+                before, after = old_code, new_code
+                if lang == "js":
+                    before = audit._strip_c_style_comments(old_s, blank_strings=True)
+                    after = audit._strip_c_style_comments(new_s, blank_strings=True)
+                for line in _added_lines(before, after):
+                    for trap in audit.debug_traps(line, lang):
+                        add_hit(f"debug trap {trap}")
             # A comment or string can start on a different line. Compare whole
             # snippets before diffing lines, reusing the blanked code above.
             if lang in audit.VACUOUS_ASSERTION_RE:

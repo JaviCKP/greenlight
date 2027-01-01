@@ -1229,6 +1229,40 @@ def assertion_examples(name: str, real: str, calls: tuple[str, ...]) -> str:
     return f'{comment} {examples}\n"{examples}"\n{real}\n'
 
 
+DEBUG_TRAPS = {
+    "test_cart.py": ("breakpoint()", "pdb.set_trace()", "ipdb.set_trace()", "pudb.set_trace()",
+                     "page.pause()", "self.page.pause()", "import pdb; pdb.set_trace()"),
+    "cart.test.js": ("await page.pause();", "this.page.pause()", "debugger;", "debugger",
+                     "if (slow) { debugger }", "debugger; // look here"),
+}
+# None of these stops a run.
+DEBUG_LOOKALIKES = {
+    "test_cart.py": (
+        "# breakpoint()\n"
+        "x = 1  # pdb.set_trace()\n"
+        "HELP = 'call breakpoint() or page.pause()'\n"
+        'DOC = """\npdb.set_trace()\nbreakpoint()\n"""\n'
+        "custom_breakpoint()\n"
+        "media.pause()\n"
+        "homepage.pause()\n"
+        "editor.breakpoint(3)\n"
+        "editor().breakpoint(3)\n"
+        "debugger = None\n"
+    ),
+    "cart.test.js": (
+        "// debugger;\n"
+        "/* page.pause()\ndebugger;\n*/\n"
+        "const help = 'type debugger; or page.pause()';\n"
+        "const page1 = `\ndebugger;\nawait page.pause();\n`;\n"
+        "obj.debugger;\n"
+        "const names = { debugger: 1 };\n"
+        "$debugger;\n"
+        "media.pause();\n"
+        "custom_breakpoint();\n"
+    ),
+}
+
+
 class AuditTestsSuiteTests(unittest.TestCase):
     def test_vacuous_assertions_only_in_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1245,6 +1279,27 @@ class AuditTestsSuiteTests(unittest.TestCase):
                  for f in findings if f["rule"] == "vacuous-assertion"],
                 expected,
             )
+
+    def _debug_traps(self, name: str, source: str) -> list[tuple[int, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / name).write_text(source, encoding="utf-8")
+            findings = audit_tests.audit_tests(Path(tmp))["findings"]
+        return [(f["line"], f["severity"]) for f in findings if f["rule"] == "debug-trap-in-test"]
+
+    def test_debug_traps_in_complete_and_incomplete_python(self) -> None:
+        # The second source does not parse, so the line-based fallback reads it.
+        for suffix in ("", "def incomplete(:\n"):
+            for call in DEBUG_TRAPS["test_cart.py"]:
+                with self.subTest(call=call, suffix=suffix):
+                    source = f"{DEBUG_LOOKALIKES['test_cart.py']}def test_cart(page):\n    {call}\n"
+                    self.assertEqual(self._debug_traps("test_cart.py", source + suffix), [(source.count("\n"), "high")])
+
+    def test_debug_traps_in_js_and_ts(self) -> None:
+        for name in ("cart.test.js", "cart.spec.ts"):
+            for call in DEBUG_TRAPS["cart.test.js"]:
+                with self.subTest(name=name, call=call):
+                    source = f"{DEBUG_LOOKALIKES['cart.test.js']}{call}\n"
+                    self.assertEqual(self._debug_traps(name, source), [(source.count("\n"), "high")])
 
     def test_vacuous_python_checks_in_complete_and_incomplete_source(self) -> None:
         path = Path("test_cart.py")
@@ -1731,6 +1786,24 @@ class GuardrailHookTests(unittest.TestCase):
         self.assertIsNone(edit("test_cart.py", "", "assert(true)"))
         self.assertIsNone(edit("cart.test.ts", "", "/*\nassert.ok(true)\n*/"))
         self.assertIsNone(edit("cart_test.go", "", "var example = `example\nassert.True(t, true)\n`"))
+
+    def test_warns_on_newly_introduced_debug_traps(self) -> None:
+        def edit(name: str, old: str, new: str) -> str | None:
+            return guardrail_hook.check_payload(
+                {"tool_name": "Edit", "tool_input": {"file_path": f"tests/{name}", "old_string": old, "new_string": new}}
+            )
+
+        for name, calls in DEBUG_TRAPS.items():
+            clean = DEBUG_LOOKALIKES[name]
+            self.assertIsNone(edit(name, "", clean))
+            for call in calls:
+                with self.subTest(name=name, call=call):
+                    self.assertIn("debug trap", edit(name, clean, clean + call) or "")
+                    self.assertIsNone(edit(name, call, call + "\n" + clean))  # it was there before
+                    self.assertIsNone(edit(name, clean + call, clean))  # removing it is welcome
+        for name in ("cart_test.go", "test_cart.py"):
+            self.assertIsNone(edit(name, "", "debugger\n"))
+        self.assertIsNone(edit("cart_test.go", "", "breakpoint()\n"))
 
     def test_warns_on_newly_introduced_sleeps_and_skips(self) -> None:
         cases = [
