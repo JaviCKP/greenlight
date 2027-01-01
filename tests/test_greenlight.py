@@ -3709,6 +3709,38 @@ jobs:
             "demo/TestHelpers.py::Cart::total": 6,
         })
 
+    def test_junit_default_namespace_keeps_local_durations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.xml"
+            report.write_text(
+                '<testsuite xmlns="urn:junit" xmlns:ext="urn:extension">'
+                '<testcase file="test_a.py" name="test_a" time="2.5"/>'
+                '<ext:testcase name="unrelated" time="10"/>'
+                '</testsuite>',
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "durations.json"
+            ci_history.generate_durations_from_paths([report], output=output)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_a.py::test_a": 2.5})
+
+    def test_junit_prefixed_artifact_keeps_durations(self) -> None:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("report.xml", (
+                '<j:testsuite xmlns:j="urn:junit">'
+                '<j:testcase file="test_b.py" name="test_b" time="3"/>'
+                '</j:testsuite>'
+            ))
+        responses = [
+            {"workflow_runs": [{"id": 1}]},
+            {"artifacts": [{"name": "junit", "archive_download_url": "archive"}]},
+            archive.getvalue(),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ci_history, "_gh_api_get", side_effect=responses):
+            output = Path(tmp) / "durations.json"
+            ci_history.generate_durations_from_main("owner/repo", output=output)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_b.py::test_b": 3.0})
+
     def test_junit_file_keeps_pytest_classes_in_shard_durations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "junit.xml"
