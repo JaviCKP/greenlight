@@ -431,10 +431,12 @@ def _inspect_text(
     if re.search(r"(?:@playwright/test|pytest-playwright|\bplaywright\b)", low):
         _add_unique(stack_evidence["playwright"], rel_path)
 
-    if re.search(r"(?:\[tool\.uv\]|\buv\b)", low) and rel_path.endswith(
-        ("pyproject.toml", "requirements.txt", "requirements-dev.txt")
-    ):
-        if "[tool.uv]" in low or re.search(r"(?m)^\s*uv(?:[=<>!~\s]|$)", low):
+    if rel_path.endswith(("pyproject.toml", "requirements.txt", "requirements-dev.txt")):
+        # A subtable such as [tool.uv.sources] implicitly defines [tool.uv].
+        uv_table = rel_path.endswith("pyproject.toml") and re.search(
+            r"(?m)^[ \t]*\[\[?[ \t]*tool[ \t]*\.[ \t]*uv[ \t]*(?:\.|\])", low
+        )
+        if uv_table or re.search(r"(?m)^\s*uv(?:[=<>!~\s]|$)", low):
             add_runner("uv", rel_path)
     if re.search(r"\bpytest-testmon\b", low):
         add_runner("pytest-testmon", rel_path)
