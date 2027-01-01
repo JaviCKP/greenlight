@@ -1144,6 +1144,37 @@ class AuditTestsSuiteTests(unittest.TestCase):
                 [("tests/wait.rs", 5), ("src/lib.rs", 8)],
             )
 
+    def test_jvm_audit_ignores_quoted_examples_but_keeps_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CartTest.java").write_text(
+                'class CartTest {\n'
+                '    String example = "@Disabled @DirtiesContext Thread.sleep(5)";\n'
+                '    @Ignore("example: Thread.sleep(5)")\n'
+                '    void waits() throws Exception {\n'
+                '        log("// @Ignore"); Thread.sleep(5);\n'
+                '        log("""\n@Disabled Thread.sleep(5)\n""");\n'
+                '    }\n}\n', encoding="utf-8",
+            )
+            (root / "ShopTest.kt").write_text(
+                'class ShopTest {\n'
+                '    fun `documents @Ignore and @DirtiesContext`() {\n'
+                '        println("Thread.sleep(10)")\n'
+                '        println("done: ${Thread.sleep(10)} @Ignore")\n'
+                '        println("""\n@Disabled Thread.sleep(10)\n""")\n'
+                '        Thread.sleep(10)\n'
+                '        println("\\${Thread.sleep(10)}")\n'
+                '        println("${run { log("}"); Thread.sleep(1) }} @Ignore")\n'
+                '    }\n}\n', encoding="utf-8",
+            )
+            findings = audit_tests.audit_tests(root)["findings"]
+        self.assertCountEqual(
+            [(f["file"], f["line"], f["rule"]) for f in findings],
+            [("CartTest.java", 3, "skipped-test"), ("CartTest.java", 5, "fixed-sleep"),
+             ("ShopTest.kt", 4, "fixed-sleep"), ("ShopTest.kt", 8, "fixed-sleep"),
+             ("ShopTest.kt", 10, "fixed-sleep")],
+        )
+
     def test_jvm_audit_handles_kotlin_and_junit4_ignore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

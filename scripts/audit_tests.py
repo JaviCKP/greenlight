@@ -426,12 +426,14 @@ def rust_cfg_test_masked(text: str) -> str | None:
 
 
 def _strip_c_style_comments(
-    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False, dart: bool = False, ruby: bool = False
+    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False, dart: bool = False, ruby: bool = False,
+    jvm_suffix: str = "",
 ) -> str:
     """Replace // and /* */ comments with spaces while preserving newlines and string literals.
 
     With ``blank_strings``, the contents of string literals become spaces too (the quotes and
     every line break stay), so a pattern can no longer match inside a string or a test name.
+    With ``jvm_suffix``, mask text blocks but keep Kotlin template expressions as code.
     With ``php``, ``#`` comments (but not ``#[Attribute]``), multi-line quoted strings, and
     heredoc/nowdoc bodies are handled the PHP way. With ``ruby``, ``#`` comments and
     ``=begin``/``=end`` blocks are stripped and ``//`` is not a comment.
@@ -440,6 +442,9 @@ def _strip_c_style_comments(
     n = len(text)
     i = 0
     in_str: str | None = None
+    # A Kotlin string template temporarily returns to code. Inner braces
+    # resume code; the closing template brace resumes the string delimiter.
+    templates: list[str | None] = []
 
     def keep(c: str) -> str:
         return " " if blank_strings and c not in _LINE_BREAKS else c
@@ -449,7 +454,18 @@ def _strip_c_style_comments(
         nxt = text[i + 1] if i + 1 < n else ""
 
         if in_str is not None:
-            if ch == "\\" and i + 1 < n:
+            if jvm_suffix == ".kt" and in_str.startswith('"') and ch == "$" and nxt == "{":
+                templates.append(in_str)
+                in_str = None
+                out.append("${")
+                i += 2
+                continue
+            if in_str == '"""' and text.startswith(in_str, i):
+                out.append(in_str)
+                in_str = None
+                i += 3
+                continue
+            if ch == "\\" and i + 1 < n and not (jvm_suffix == ".kt" and in_str == '"""'):
                 out.append(keep(ch))
                 out.append(keep(text[i + 1]))
                 i += 2
@@ -457,13 +473,24 @@ def _strip_c_style_comments(
             if ch == in_str:
                 out.append(ch)
                 in_str = None
-            elif ch == "\n" and in_str != "`" and not php and not ruby:
+            elif ch == "\n" and in_str not in ("`", '"""') and not php and not ruby:
                 out.append(ch)
                 in_str = None
             else:
                 out.append(keep(ch))
             i += 1
             continue
+
+        if jvm_suffix and text.startswith('"""', i):
+            in_str = '"""'
+            out.append(in_str)
+            i += 3
+            continue
+        if templates:
+            if ch == "{":
+                templates.append(None)
+            elif ch == "}":
+                in_str = templates.pop()
 
         if dart and (ch in "'\"" or (ch == "r" and nxt in {"'", '"'})):
             # Dart raw strings ignore backslash escapes. Triple quotes span lines.
@@ -1295,7 +1322,7 @@ def _audit_c_family_file(rel_path: str, text: str, stack: str) -> list[Finding]:
 
 
 def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
-    cleaned = _strip_c_style_comments(text)
+    cleaned = _strip_c_style_comments(text, blank_strings=True, jvm_suffix=Path(rel_path).suffix)
     findings = _audit_vacuous(rel_path, text, "java")
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
