@@ -2811,7 +2811,14 @@ def audit_azure_pipelines(rel_path: str, text: str) -> list[Finding]:
     for job_name, job_line, jrows in job_slices:
         jtext = "\n".join(r for _, r in jrows)
         has_cache = bool(_AZURE_CACHE_RE.search(jtext))
-        has_timeout = bool(_AZURE_TIMEOUT_RE.search(jtext))
+        # Only direct job properties count, including those after steps.
+        # An implicit job has no "- job:" header to skip.
+        properties = jrows[1:] if _AZURE_JOB_START_RE.match(jrows[0][1]) else jrows
+        job_indent = min((_indent(raw) for _, raw in properties), default=0)
+        has_timeout = any(
+            _indent(raw) == job_indent and _AZURE_TIMEOUT_RE.match(raw)
+            for _, raw in properties
+        )
         has_parallel = bool(_AZURE_PARALLEL_RE.search(jtext))
         # Job-level continueOnError sits directly under the job header, not inside steps:
         steps_idx = next(

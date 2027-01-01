@@ -3001,6 +3001,36 @@ jobs:
       - script: go test ./...
 """
 
+    def test_azure_step_timeout_does_not_cover_the_job(self) -> None:
+        text = """\
+jobs:
+  - job: step_only
+    steps:
+      - script: pytest
+        timeoutInMinutes: 5
+  -   job: job_timeout
+      steps:
+        - script: pytest
+      timeoutInMinutes: '20'
+  - job: nested
+    variables:
+      timeoutInMinutes: 30
+    steps:
+      - script: pytest
+"""
+        findings = audit_ci.audit_azure_pipelines("azure-pipelines.yml", text)
+        self.assertEqual(
+            [(f.job, f.line) for f in findings if f.rule == "azure-missing-timeout"],
+            [("step_only", 2), ("nested", 10)],
+        )
+
+    def test_azure_implicit_job_timeout(self) -> None:
+        steps = "steps:\n- script: pytest\n  timeoutInMinutes: 5\n"
+        for text, expected in ((steps, ["pipeline"]), (steps + "timeoutInMinutes: 20\n", [])):
+            with self.subTest(text=text):
+                findings = audit_ci.audit_azure_pipelines("azure-pipelines.yml", text)
+                self.assertEqual([f.job for f in findings if f.rule == "azure-missing-timeout"], expected)
+
     def test_azure_pipelines_noisy_vs_clean_and_guardrails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
