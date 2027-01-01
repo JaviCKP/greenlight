@@ -6954,5 +6954,71 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
         self.assertNotIn("fit/fdescribe(", context)
 
 
+class RustInlineCfgTestTests(unittest.TestCase):
+    SRC = (
+        "pub fn prod() { std::thread::sleep(d); assert!(ready); return; }\n"
+        "const BRACE: char = '{';\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    /* outer /* inner } */ still comment } */\n"
+        "    const RAW: &str = r#\"{\" }#;\n"
+        "    #[test]\n"
+        "    #[ignore]\n"
+        "    fn waits<'a>(x: &'a str) { thread::sleep(d); assert_eq!(x, x); }\n"
+        "}\n"
+    )
+
+    def test_span_extraction_handles_comments_raw_strings_lifetimes(self) -> None:
+        spans = audit_tests.extract_rust_cfg_test_spans(self.SRC)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0][0], 3)
+        self.assertIn("fn waits", spans[0][1])
+        compound = "#[cfg(all(test, feature = \"x\"))]\nfn helper() { assert!(true); }\n"
+        self.assertEqual(len(audit_tests.extract_rust_cfg_test_spans(compound)), 1)
+        self.assertEqual(audit_tests.extract_rust_cfg_test_spans("#[cfg(test)]\nmod tests;\n"), [])
+
+    def test_audit_flags_inline_sleep_and_ignore_not_production(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "lib.rs").write_text(self.SRC, encoding="utf-8")
+            result = audit_tests.audit_tests(root)
+            self.assertEqual(result["scanned_by_stack"]["rust"], 1)
+            self.assertCountEqual(
+                [(f["file"], f["line"], f["rule"]) for f in result["findings"]],
+                [("src/lib.rs", 8, "skipped-test"), ("src/lib.rs", 9, "fixed-sleep")],
+            )
+
+    def test_verify_measures_only_cfg_test_spans(self) -> None:
+        measured = verify_integrity.measure_text("src/lib.rs", self.SRC)
+        self.assertIsNotNone(measured)
+        kind, metrics = measured
+        self.assertEqual(kind, "test")
+        self.assertEqual(metrics["tests"], 1)
+        self.assertEqual(metrics["skips"], 1)
+        # Production assert!/return are outside the span and never counted.
+        self.assertEqual(metrics["early_returns"], 0)
+        weakened = self.SRC.replace("assert_eq!(x, x)", "assert!(true)")
+        _, weak_metrics = verify_integrity.measure_text("src/lib.rs", weakened)
+        self.assertLess(weak_metrics["strict_assertions"], metrics["strict_assertions"])
+        self.assertIsNone(verify_integrity.measure_text("src/plain.rs", "pub fn f() { assert!(true); }\n"))
+
+    def test_guardrail_flags_inline_edits_and_ignores_production(self) -> None:
+        hits = guardrail_hook._analyze_file_edits(
+            "src/lib.rs", "test",
+            [("    fn waits() { assert_eq!(x, x); }",
+              "    #[ignore]\n    fn waits() { thread::sleep(d); }")],
+            self.SRC,
+        )
+        self.assertTrue(any("ignore" in h for h in hits), hits)
+        self.assertTrue(any("thread::sleep" in h for h in hits), hits)
+        prod_hits = guardrail_hook._analyze_file_edits(
+            "src/lib.rs", "test",
+            [("pub fn prod() { }", "pub fn prod() { std::thread::sleep(d); }")],
+            self.SRC,
+        )
+        self.assertEqual(prod_hits, [])
+
+
 if __name__ == "__main__":
     unittest.main()

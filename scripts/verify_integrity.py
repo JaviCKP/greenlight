@@ -347,6 +347,12 @@ def _count_config_metrics(rel_path: str, text: str) -> dict[str, int]:
 
 
 def measure_text(rel_path: str, text: str) -> tuple[str, dict[str, Any]] | None:
+    # Inline Rust tests: a src/**/*.rs file counts only its #[cfg(test)] spans,
+    # never production assert!/return.
+    if rel_path.endswith(".rs") and "tests" not in Path(rel_path).parts[:-1]:
+        masked = audit_tests.rust_cfg_test_masked(text)
+        if masked is not None:
+            return ("test", _count_non_python_test_metrics("rs", masked))
     kind = guardrail_hook.classify_file(rel_path)
     if kind is None:
         return None
@@ -502,7 +508,7 @@ def scan_directory(
             fpath = cur / fname
             rel = fpath.relative_to(root).as_posix()
             kind = guardrail_hook.classify_file(rel)
-            if kind is None:
+            if kind is None and not rel.endswith(".rs"):
                 continue
             if kind == "snapshot":
                 try:
@@ -576,7 +582,7 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
         if any(part in IGNORE_DIRS for part in Path(rel).parts[:-1]):
             continue
         kind = guardrail_hook.classify_file(rel)
-        if kind is None:
+        if kind is None and not rel.endswith(".rs"):
             continue
         if kind == "snapshot":
             show_snap = subprocess.run(
