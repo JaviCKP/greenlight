@@ -190,11 +190,12 @@ SWIFT_SLEEP_RE = re.compile(r"\b(?:Thread|Task)\.sleep\s*\(|(?<![\w.])usleep\s*\
 # Interactive stops left from debugging: a headless run waits there until its timeout.
 # Matched on code without comments and strings, here and in guardrail_hook.py.
 DEBUG_TRAP_RE = {
-    "py": re.compile(
-        r"(?<![\w.])(?<!\bdef )breakpoint\s*\(|(?<![\w.])(?:pdb|ipdb|pudb)\.set_trace\s*\(|\bpage\.pause\s*\("
-    ),
-    "js": re.compile(r"\bpage\.pause\s*\(|(?<![.\w$])debugger(?=\s*(?:;|$|\}))"),
+    "py": re.compile(r"(?<!\w)(?:breakpoint|(?:pdb|ipdb|pudb)\.set_trace|page\.pause)(?=[ \t]*\()"),
+    "js": re.compile(r"\bpage\.pause(?=\s*\()|(?<![\w$])debugger(?=[ \t]*(?:[;}]|$))", re.M),
 }
+# What can stand before a `debugger` statement on its line. Anything else makes it a
+# property, or a part of a regular expression such as /debugger;/.
+JS_BEFORE_STATEMENT_RE = re.compile(r"(?:^|[;{}):]|\belse|\bdo)\s*$")
 
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
@@ -933,7 +934,7 @@ class _PythonTestVisitor(ast.NodeVisitor):
             or chain in (["pdb", "set_trace"], ["ipdb", "set_trace"], ["pudb", "set_trace"])
             or chain[-2:] == ["page", "pause"]
         ):
-            self.findings.append(_debug_trap(self.rel_path, node.lineno, ".".join(chain)))
+            self.findings.append(_debug_trap(self.rel_path, node.lineno, ".".join(chain[-2:])))
 
         # 2. Cold subprocess & per-test browser launch (skip conftest.py session/worker setup)
         if not self.is_conftest:
@@ -1067,8 +1068,13 @@ def _python_code(text: str) -> str:
                 # Keep a value after return so the hook won't flag a bare return.
                 value = '""' if token.type == tokenize.STRING and row == start else ""
                 lines[row - 1] = line[:lo] + value.ljust(hi - lo) + line[hi:]
-    except (tokenize.TokenError, IndentationError):
-        pass  # Keep the tokens read before the syntax error.
+    except (tokenize.TokenError, IndentationError) as error:
+        # Keep the tokens read before the syntax error. An unfinished string runs to the end.
+        if isinstance(error, tokenize.TokenError) and "string" in error.args[0]:
+            row = error.args[1][0]
+            opening = re.search(r"\"{3}|'{3}", lines[row - 1])
+            if opening:
+                lines[row - 1:] = [lines[row - 1][:opening.start()] + '""'] + [""] * (len(lines) - row)
     return "\n".join(lines)
 
 
@@ -1094,9 +1100,23 @@ def _audit_vacuous(rel_path: str, text: str, lang: str, *, cleaned: bool = False
     return [_vacuous_assertion(rel_path, line) for line, _ in vacuous_assertions(text, lang, cleaned=cleaned)]
 
 
-def debug_traps(code_line: str, lang: str) -> list[str]:
-    """Names of the interactive stops on a line whose comments and strings are blanked."""
-    return ["".join(m.group().split()).rstrip("(") for m in DEBUG_TRAP_RE[lang].finditer(code_line)]
+def debug_traps(code: str, lang: str) -> list[tuple[int, str]]:
+    """Line numbers and names of the interactive stops in code whose comments and strings are blanked."""
+    traps = []
+    line, offset = 1, 0
+    for match in DEBUG_TRAP_RE[lang].finditer(code):
+        name, start = match.group(), match.start()
+        line += code.count("\n", offset, start)
+        offset = start
+        if name in ("breakpoint", "debugger"):
+            before = code[max(0, start - 200):start]
+            # `editor. breakpoint()` and `obj.debugger` are names of something else.
+            if before.rstrip().endswith(".") or re.search(r"\bdef\s+$", before):
+                continue
+            if lang == "js" and not JS_BEFORE_STATEMENT_RE.search(before.rpartition("\n")[2]):
+                continue
+        traps.append((line, name))
+    return traps
 
 
 def _debug_trap(rel_path: str, line: int, call: str) -> Finding:
@@ -1127,9 +1147,8 @@ def _audit_python_fallback(
     rel_path: str, is_conftest: bool, lines: list[str]
 ) -> list[Finding]:
     findings: list[Finding] = []
-    for idx, code in enumerate(_python_code("\n".join(lines)).split("\n"), start=1):
-        for trap in debug_traps(code, "py"):
-            findings.append(_debug_trap(rel_path, idx, trap))
+    for line, trap in debug_traps(_python_code("\n".join(lines)), "py"):
+        findings.append(_debug_trap(rel_path, line, trap))
     for idx, raw in enumerate(lines, start=1):
         stripped = raw.lstrip()
         if not stripped or stripped.startswith("#"):
@@ -1196,11 +1215,14 @@ def _audit_js_ts_file(
     # fallback for a stray backtick in a regex, which could hide later calls.
     template_code = _strip_c_style_comments(text, blank_strings=True) if cleaned.count("`") >= 2 else ""
     marker_lines = template_code.splitlines() if template_code.count("`") % 2 == 0 else []
+    code_lines = marker_lines or [js_marker_code(line) for line in cleaned.splitlines()]
+    for trap_line, trap in debug_traps("\n".join(code_lines), "js"):
+        findings.append(_debug_trap(rel_path, trap_line, trap))
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
             continue
-        code = marker_lines[idx - 1] if marker_lines else js_marker_code(line)
+        code = code_lines[idx - 1]
         if JS_FIXED_SLEEP_RE.search(code):
             findings.append(
                 Finding(
@@ -1212,8 +1234,6 @@ def _audit_js_ts_file(
                     fix="Use Playwright web-first assertions (`await expect(locator).toBeVisible()`) or wait for a network/DOM event.",
                 )
             )
-        for trap in debug_traps(code, "js"):
-            findings.append(_debug_trap(rel_path, idx, trap))
         if JS_BROWSER_LAUNCH_RE.search(line):
             findings.append(
                 Finding(
