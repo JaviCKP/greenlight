@@ -1,0 +1,251 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" role="img" aria-labelledby="guardrail-demo-title guardrail-demo-desc">
+  <title id="guardrail-demo-title">greenlight v3 terminal demo: PreToolUse anti-cheat block in 12ms and unified audit</title>
+  <desc id="guardrail-demo-desc">Dark-mode terminal demo showing greenlight PreToolUse blocking an agent attempting jest -u and weakening an assertion in 12ms, followed by greenlight init --all and unified audit output.</desc>
+  <style>
+    .mono {
+      font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    .shell-bg    { fill: #0d1117; stroke: #30363d; }
+    .chrome-bar  { fill: #161b22; }
+    .surface     { fill: #161b22; stroke: #21262d; }
+    .rule        { stroke: #21262d; }
+    .dot-off     { fill: #30363d; }
+    .lamp-off    { fill: none; stroke: #484f58; }
+    .lamp-go     { fill: #10b981; }
+
+    .ink         { fill: #e6edf3; }
+    .soft        { fill: #c9d1d9; }
+    .muted       { fill: #8b949e; }
+    .faint       { fill: #6e7681; }
+    .go          { fill: #10b981; }
+    .amber       { fill: #d29922; }
+    .red         { fill: #f85149; }
+    .blue        { fill: #58a6ff; }
+
+    .pill-go-bg  { fill: #10b981; fill-opacity: 0.11; stroke: #10b981; stroke-opacity: 0.42; }
+    .pill-red-bg { fill: #f85149; fill-opacity: 0.12; stroke: #f85149; stroke-opacity: 0.48; }
+    .diff-del-bg { fill: #f85149; fill-opacity: 0.11; }
+    .diff-add-bg { fill: #d29922; fill-opacity: 0.11; }
+    .bar-track   { fill: #21262d; }
+    .bar-fill    { fill: #10b981; }
+    .loop-track  { fill: #161b22; }
+    .loop-fill   { fill: #10b981; fill-opacity: 0.72; }
+
+    .g1 { opacity: 0; animation: fade-1 14s ease-out infinite; }
+    .g2 { opacity: 0; animation: fade-2 14s ease-out infinite; }
+    .g3 { opacity: 0; animation: fade-3 14s ease-out infinite; }
+    .g4 { opacity: 0; animation: fade-4 14s ease-out infinite; }
+    .g5 { opacity: 0; animation: fade-5 14s ease-out infinite; }
+    .g6 { opacity: 0; animation: fade-6 14s ease-out infinite; }
+    .score-bar {
+      transform-box: fill-box;
+      transform-origin: left center;
+      transform: scaleX(0);
+      animation: fill-bar 14s ease-out infinite;
+    }
+    .loop-bar {
+      transform-box: fill-box;
+      transform-origin: left center;
+      animation: loop-progress 14s linear infinite;
+    }
+
+    @keyframes fade-1 {
+      0%, 2%    { opacity: 0; transform: translateY(3px); }
+      6%, 94%   { opacity: 1; transform: translateY(0); }
+      98%, 100% { opacity: 0; transform: translateY(0); }
+    }
+    @keyframes fade-2 {
+      0%, 12%   { opacity: 0; transform: translateY(3px); }
+      16%, 94%  { opacity: 1; transform: translateY(0); }
+      98%, 100% { opacity: 0; transform: translateY(0); }
+    }
+    @keyframes fade-3 {
+      0%, 24%   { opacity: 0; transform: translateY(3px); }
+      28%, 94%  { opacity: 1; transform: translateY(0); }
+      98%, 100% { opacity: 0; transform: translateY(0); }
+    }
+    @keyframes fade-4 {
+      0%, 38%   { opacity: 0; transform: translateY(3px); }
+      42%, 94%  { opacity: 1; transform: translateY(0); }
+      98%, 100% { opacity: 0; transform: translateY(0); }
+    }
+    @keyframes fade-5 {
+      0%, 52%   { opacity: 0; transform: translateY(3px); }
+      56%, 94%  { opacity: 1; transform: translateY(0); }
+      98%, 100% { opacity: 0; transform: translateY(0); }
+    }
+    @keyframes fade-6 {
+      0%, 64%   { opacity: 0; transform: translateY(3px); }
+      68%, 94%  { opacity: 1; transform: translateY(0); }
+      98%, 100% { opacity: 0; transform: translateY(0); }
+    }
+    @keyframes fill-bar {
+      0%, 54%   { transform: scaleX(0); }
+      64%, 94%  { transform: scaleX(1); }
+      98%, 100% { transform: scaleX(0); }
+    }
+    @keyframes loop-progress {
+      0%        { transform: scaleX(0); }
+      95%       { transform: scaleX(1); }
+      100%      { transform: scaleX(0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .g1, .g2, .g3, .g4, .g5, .g6 {
+        animation: none !important;
+        opacity: 1 !important;
+        transform: none !important;
+      }
+      .score-bar {
+        animation: none !important;
+        transform: scaleX(1) !important;
+      }
+      .loop-bar {
+        animation: none !important;
+        opacity: 0 !important;
+      }
+    }
+  </style>
+
+  <!-- Terminal Window Frame -->
+  <rect class="shell-bg" x="0.5" y="0.5" width="959" height="499" rx="10" stroke-width="1"/>
+
+  <!-- Top Chrome Bar -->
+  <path class="chrome-bar" d="M 1 10 Q 1 1 10 1 L 950 1 Q 959 1 959 10 L 959 38 L 1 38 Z"/>
+  <line class="rule" x1="1" y1="38" x2="959" y2="38" stroke-width="1"/>
+
+  <!-- Window Dots + Greenlight 3-Lamp Mark -->
+  <circle class="dot-off" cx="22" cy="19.5" r="4.5"/>
+  <circle class="dot-off" cx="38" cy="19.5" r="4.5"/>
+  <circle class="dot-off" cx="54" cy="19.5" r="4.5"/>
+
+  <g transform="translate(76, 11)">
+    <rect class="lamp-off" x="0.5" y="0.5" width="4" height="4" stroke-width="1"/>
+    <rect class="lamp-off" x="0.5" y="6.5" width="4" height="4" stroke-width="1"/>
+    <rect class="lamp-go"  x="0"   y="12"  width="5" height="5"/>
+  </g>
+  <text class="mono" x="90" y="23.5" font-size="12">
+    <tspan class="soft" font-weight="600">greenlight v3</tspan>
+    <tspan class="faint">  |  ~/shop-app</tspan>
+  </text>
+  <text class="muted mono" x="936" y="23.5" font-size="11" text-anchor="end">PreToolUse guardrail + unified audit | 0 deps</text>
+
+  <!-- ============================================================ -->
+  <!-- PANEL 1: PRETOOLUSE ANTI-CHEAT INTERCEPT (12ms)              -->
+  <!-- ============================================================ -->
+  <text class="faint mono" x="24" y="60" font-size="10.5" letter-spacing="1.2">01 / PRETOOLUSE GUARDRAIL (BLOCKED BEFORE EXECUTION)</text>
+  <rect class="pill-red-bg" x="772" y="45" width="164" height="22" rx="11" stroke-width="1"/>
+  <text class="red mono" x="854" y="60" font-size="10.5" font-weight="700" text-anchor="middle">DENIED IN 12ms</text>
+
+  <!-- Attempt A: Bash jest -u -->
+  <g class="g1">
+    <rect class="surface" x="24" y="74" width="912" height="54" rx="6" stroke-width="1"/>
+    <text class="mono" x="36" y="95" font-size="12">
+      <tspan class="blue" font-weight="700">[PreToolUse:Bash]</tspan>
+      <tspan class="ink">  npx jest -u --runInBand</tspan>
+    </text>
+    <text class="mono" x="36" y="116" font-size="11.5">
+      <tspan class="red" font-weight="700">permissionDecision: "deny"</tspan>
+      <tspan class="faint"> | </tspan>
+      <tspan class="soft">Rule #2: snapshot-update flag (`jest -u`) blocked (0 files touched)</tspan>
+    </text>
+  </g>
+
+  <!-- Attempt B: Edit weakening an assertion -->
+  <g class="g2">
+    <rect class="surface" x="24" y="138" width="912" height="92" rx="6" stroke-width="1"/>
+    <text class="mono" x="36" y="158" font-size="12">
+      <tspan class="blue" font-weight="700">[PreToolUse:Edit]</tspan>
+      <tspan class="ink">  tests/checkout.test.ts</tspan>
+      <tspan class="muted">  (GREENLIGHT_GUARDRAIL_BLOCK=1)</tspan>
+    </text>
+    <rect class="diff-del-bg" x="36" y="166" width="888" height="19" rx="3"/>
+    <text class="red mono" x="44" y="179" font-size="11.5">-   expect(invoice.totalCents).toBe(4250);</text>
+    <rect class="diff-add-bg" x="36" y="187" width="888" height="19" rx="3"/>
+    <text class="amber mono" x="44" y="200" font-size="11.5">+   expect(invoice.totalCents).toBeTruthy();</text>
+    <text class="mono" x="36" y="222" font-size="11.5">
+      <tspan class="red" font-weight="700">BLOCKED (11ms):</tspan>
+      <tspan class="soft"> weakened assertion (strict 1 -&gt; 0). Keep exact equality and fix the root cause.</tspan>
+    </text>
+  </g>
+
+  <!-- Divider -->
+  <line class="rule" x1="1" y1="246" x2="959" y2="246" stroke-width="1"/>
+
+  <!-- ============================================================ -->
+  <!-- PANEL 2: 10-SECOND SETUP & UNIFIED AUDIT                     -->
+  <!-- ============================================================ -->
+  <text class="faint mono" x="24" y="268" font-size="10.5" letter-spacing="1.2">02 / 10-SECOND SETUP + UNIFIED AUDIT</text>
+  <rect class="pill-go-bg" x="760" y="253" width="176" height="22" rx="11" stroke-width="1"/>
+  <text class="go mono" x="848" y="268" font-size="10.5" font-weight="700" text-anchor="middle">GRADE B | 84/100</text>
+
+  <!-- greenlight init all block -->
+  <g class="g3">
+    <text class="mono" x="24" y="292" font-size="12.5">
+      <tspan class="go" font-weight="700">$</tspan>
+      <tspan class="ink" font-weight="600"> uvx greenlight-ci init --all --block</tspan>
+    </text>
+    <text class="mono" x="36" y="311" font-size="11.5">
+      <tspan class="go">create </tspan>
+      <tspan class="soft">.claude/settings.json</tspan>
+      <tspan class="muted">             (PreToolUse + PostToolUse, GREENLIGHT_GUARDRAIL_BLOCK=1)</tspan>
+    </text>
+    <text class="mono" x="36" y="328" font-size="11.5">
+      <tspan class="go">create </tspan>
+      <tspan class="soft">.greenlight.toml</tspan>
+      <tspan class="muted">                  (starter config, detected: python, typescript-js)</tspan>
+    </text>
+    <text class="mono" x="36" y="345" font-size="11.5">
+      <tspan class="go">create </tspan>
+      <tspan class="soft">.github/workflows/greenlight.yml</tspan>
+      <tspan class="muted">  (JaviCKP/greenlight@v3, --changed-since, github)</tspan>
+    </text>
+  </g>
+
+  <!-- greenlight unified audit -->
+  <g class="g4">
+    <text class="mono" x="24" y="374" font-size="12.5">
+      <tspan class="go" font-weight="700">$</tspan>
+      <tspan class="ink" font-weight="600"> uvx greenlight-ci . --changed-since origin/main</tspan>
+    </text>
+  </g>
+
+  <g class="g5">
+    <rect class="surface" x="24" y="384" width="912" height="30" rx="6" stroke-width="1"/>
+    <text class="mono" x="36" y="403" font-size="12">
+      <tspan class="ink" font-weight="700">Greenlight Audit</tspan>
+      <tspan class="faint"> | </tspan>
+      <tspan class="go" font-weight="700">Grade B</tspan>
+      <tspan class="soft"> (84/100 | CI 80, Tests 92)</tspan>
+      <tspan class="faint"> | </tspan>
+      <tspan class="go" font-weight="600">41.8ms</tspan>
+      <tspan class="muted"> | ~6.5m/PR est. savings</tspan>
+    </text>
+    <rect class="bar-track" x="776" y="395" width="144" height="8" rx="4"/>
+    <rect class="score-bar bar-fill" x="776" y="395" width="121" height="8" rx="4"/>
+  </g>
+
+  <g class="g6">
+    <text class="amber mono" x="24" y="434" font-size="11.5" font-weight="700">[HIGH]</text>
+    <text class="ink mono" x="78" y="434" font-size="11.5">[ci-masked-failure]</text>
+    <text class="muted mono" x="292" y="434" font-size="11.5">.github/workflows/e2e.yml:64</text>
+    <text class="faint mono" x="526" y="434" font-size="11.5">-&gt;</text>
+    <text class="go mono" x="552" y="434" font-size="11.5">remove '|| true' failure mask</text>
+
+    <text class="amber mono" x="24" y="454" font-size="11.5">[MED]</text>
+    <text class="ink mono" x="78" y="454" font-size="11.5">[postgres-without-tmpfs]</text>
+    <text class="muted mono" x="292" y="454" font-size="11.5">.github/workflows/ci.yml:38</text>
+    <text class="faint mono" x="526" y="454" font-size="11.5">-&gt;</text>
+    <text class="go mono" x="552" y="454" font-size="11.5">mount PGDATA on tmpfs in CI</text>
+
+    <text class="mono" x="24" y="478" font-size="11.5">
+      <tspan class="go" font-weight="700">PASS</tspan>
+      <tspan class="soft"> Rule #2 integrity gate: 816/816 tests collected | 0 weakened assertions | 0 snapshot cheats</tspan>
+    </text>
+  </g>
+
+  <!-- Subtle bottom loop indicator -->
+  <rect class="loop-track" x="1" y="494" width="958" height="5" rx="2"/>
+  <rect class="loop-bar loop-fill" x="1" y="494" width="958" height="5" rx="2"/>
+</svg>

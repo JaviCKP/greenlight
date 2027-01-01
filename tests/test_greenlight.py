@@ -4366,7 +4366,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.9.0"
+        expected_version = "3.0.0"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
@@ -4413,6 +4413,7 @@ class V220PackagingRemoteAndActionTests(unittest.TestCase):
             "greenlight-verify": "greenlight_ci.verify_integrity:main",
             "greenlight-audit-ci": "greenlight_ci.audit_ci:main",
             "greenlight-audit-tests": "greenlight_ci.audit_tests:main",
+            "greenlight-guardrail": "greenlight_ci.guardrail_hook:cli",
         }
         for cli_name, entry_target in expected_scripts.items():
             pattern = rf'(?m)^{re.escape(cli_name)}\s*=\s*"{re.escape(entry_target)}"\s*$'
@@ -7622,6 +7623,387 @@ class RustInlineCfgTestTests(unittest.TestCase):
             self.SRC,
         )
         self.assertEqual(prod_hits, [])
+
+
+class V300InitAndActionTests(unittest.TestCase):
+    def test_init_all_fresh_repo_produces_grade_a_ci_and_valid_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\ndependencies = ["pytest"]\n',
+                encoding="utf-8",
+            )
+            (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = greenlight.main(["init", str(root), "--all", "--block", "--log"])
+            self.assertEqual(rc, 0)
+            out = stdout_buf.getvalue()
+            self.assertIn(".claude/settings.json", out)
+            self.assertIn(".greenlight.toml", out)
+            self.assertIn(".github/workflows/greenlight.yml", out)
+
+            settings_path = root / ".claude" / "settings.json"
+            config_path = root / ".greenlight.toml"
+            wf_path = root / ".github" / "workflows" / "greenlight.yml"
+            self.assertTrue(settings_path.is_file())
+            self.assertTrue(config_path.is_file())
+            self.assertTrue(wf_path.is_file())
+
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(settings["env"]["GREENLIGHT_GUARDRAIL_BLOCK"], "1")
+            self.assertEqual(settings["env"]["GREENLIGHT_GUARDRAIL_LOG"], "1")
+            for event in ("PreToolUse", "PostToolUse"):
+                entries = settings["hooks"][event]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["matcher"], "Edit|MultiEdit|Write|Bash")
+                cmd = entries[0]["hooks"][0]["command"]
+                self.assertEqual(cmd, "greenlight-ci guardrail")
+
+            config_text = config_path.read_text(encoding="utf-8")
+            self.assertIn("ignore_rules = []", config_text)
+            self.assertIn("python", config_text)
+            if sys.version_info >= (3, 11):
+                import tomllib
+
+                parsed_toml = tomllib.loads(config_text)
+                self.assertEqual(parsed_toml["ignore_rules"], [])
+
+            wf_text = wf_path.read_text(encoding="utf-8")
+            self.assertIn("uses: JaviCKP/greenlight@v3", wf_text)
+            self.assertIn("changed-since:", wf_text)
+            self.assertIn("format: github", wf_text)
+
+            # Generated CI workflow + .greenlight.toml must themselves pass strict audit at 100/100.
+            audit_data = greenlight.run_audit(root)
+            self.assertEqual(audit_data["scorecard"]["grade"], "A")
+            self.assertEqual(audit_data["scorecard"]["score"], 100)
+            self.assertEqual(audit_data["ci"]["finding_count"], 0)
+
+    def test_init_dry_run_makes_zero_filesystem_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = greenlight.main(["init", str(root), "--all", "--dry-run"])
+            self.assertEqual(rc, 0)
+            text = stdout_buf.getvalue()
+            self.assertIn("(dry-run)", text)
+            self.assertIn("[dry-run] create", text)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_init_hooks_preserves_existing_settings_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_dir = root / ".claude"
+            claude_dir.mkdir()
+            settings_path = claude_dir / "settings.json"
+            existing = {
+                "model": "claude-sonnet",
+                "permissions": {"allow": ["Read"]},
+                "env": {"CUSTOM_FLAG": "keep"},
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Edit",
+                            "hooks": [{"type": "command", "command": "eslint --fix"}],
+                        }
+                    ],
+                    "Stop": [
+                        {
+                            "matcher": "",
+                            "hooks": [{"type": "command", "command": "echo done"}],
+                        }
+                    ],
+                },
+            }
+            settings_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+
+            first_out = io.StringIO()
+            with redirect_stdout(first_out):
+                rc1 = greenlight.main(["init", str(root), "--hooks", "--block"])
+            self.assertEqual(rc1, 0)
+            first_bytes = settings_path.read_text(encoding="utf-8")
+            parsed = json.loads(first_bytes)
+            self.assertEqual(parsed["model"], "claude-sonnet")
+            self.assertEqual(parsed["permissions"], {"allow": ["Read"]})
+            self.assertEqual(parsed["env"]["CUSTOM_FLAG"], "keep")
+            self.assertEqual(parsed["env"]["GREENLIGHT_GUARDRAIL_BLOCK"], "1")
+            self.assertNotIn("GREENLIGHT_GUARDRAIL_LOG", parsed["env"])
+            self.assertEqual(len(parsed["hooks"]["Stop"]), 1)
+            self.assertEqual(len(parsed["hooks"]["PreToolUse"]), 2)
+            self.assertEqual(parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "eslint --fix")
+            self.assertEqual(len(parsed["hooks"]["PostToolUse"]), 1)
+
+            # Second run must be 100% idempotent with zero duplicates.
+            second_out = io.StringIO()
+            with redirect_stdout(second_out):
+                rc2 = greenlight.main(["init", str(root), "--hooks", "--block"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("unchanged", second_out.getvalue())
+            self.assertEqual(settings_path.read_text(encoding="utf-8"), first_bytes)
+
+            # Adding --log updates env cleanly without duplicating hooks.
+            third_out = io.StringIO()
+            with redirect_stdout(third_out):
+                rc3 = greenlight.main(["init", str(root), "--hooks", "--log"])
+            self.assertEqual(rc3, 0)
+            parsed_after_log = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_after_log["env"]["GREENLIGHT_GUARDRAIL_BLOCK"], "1")
+            self.assertEqual(parsed_after_log["env"]["GREENLIGHT_GUARDRAIL_LOG"], "1")
+            self.assertEqual(len(parsed_after_log["hooks"]["PreToolUse"]), 2)
+            self.assertEqual(len(parsed_after_log["hooks"]["PostToolUse"]), 1)
+
+    def test_init_force_overwrites_existing_files_and_resolves_local_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "guardrail_hook.py").write_text("# stub\n", encoding="utf-8")
+
+            with redirect_stdout(io.StringIO()):
+                rc1 = greenlight.main(["init", str(root), "--all"])
+            self.assertEqual(rc1, 0)
+            settings = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+                "python -B scripts/guardrail_hook.py",
+            )
+
+            # Modify .greenlight.toml; without --force it is skipped, with --force it is updated.
+            cfg = root / ".greenlight.toml"
+            cfg.write_text('ignore_rules = ["fixed-sleep"]\n', encoding="utf-8")
+            skip_out = io.StringIO()
+            with redirect_stdout(skip_out):
+                rc_skip = greenlight.main(["init", str(root), "--config"])
+            self.assertEqual(rc_skip, 0)
+            self.assertIn("skip", skip_out.getvalue())
+            self.assertIn("fixed-sleep", cfg.read_text(encoding="utf-8"))
+
+            force_out = io.StringIO()
+            with redirect_stdout(force_out):
+                rc_force = greenlight.main(["init", str(root), "--config", "--force"])
+            self.assertEqual(rc_force, 0)
+            self.assertIn("update", force_out.getvalue())
+            self.assertIn("ignore_rules = []", cfg.read_text(encoding="utf-8"))
+
+    def test_init_malformed_json_fails_cleanly_without_partial_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_dir = root / ".claude"
+            claude_dir.mkdir()
+            settings_path = claude_dir / "settings.json"
+            bad_cases = (
+                "{ not valid json",
+                '["list-not-object"]',
+                '{"hooks": "not-a-dict"}',
+                '{"hooks": {"PreToolUse": "not-a-list"}}',
+                '{"env": "not-a-dict"}',
+            )
+            for payload in bad_cases:
+                with self.subTest(payload=payload):
+                    settings_path.write_text(payload, encoding="utf-8")
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        rc = greenlight.main(["init", str(root), "--all", "--block"])
+                    self.assertEqual(rc, 2)
+                    self.assertIn("malformed JSON", err_buf.getvalue())
+                    self.assertEqual(settings_path.read_text(encoding="utf-8"), payload)
+                    self.assertFalse((root / ".greenlight.toml").exists())
+                    self.assertFalse((root / ".github" / "workflows" / "greenlight.yml").exists())
+
+    def test_init_backward_compat_for_directory_named_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            init_dir = parent / "init"
+            init_dir.mkdir()
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(parent)
+                for cli_args in (
+                    ["./init", "--json"],
+                    ["--json", "--", "init"],
+                    ["--strict", "init", "--json"],
+                ):
+                    with self.subTest(args=cli_args):
+                        buf = io.StringIO()
+                        with redirect_stdout(buf):
+                            rc = greenlight.main(cli_args)
+                        self.assertEqual(rc, 0)
+                        data = json.loads(buf.getvalue())
+                        self.assertEqual(data["scorecard"]["grade"], "A")
+                        self.assertFalse((init_dir / ".greenlight.toml").exists())
+
+                plain_buf = io.StringIO()
+                with redirect_stdout(plain_buf):
+                    rc_plain = greenlight.main(["--", "init"])
+                self.assertEqual(rc_plain, 0)
+                self.assertIn("Greenlight Audit", plain_buf.getvalue())
+                self.assertFalse((init_dir / ".greenlight.toml").exists())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_action_yml_schema_zero_shell_injection_and_runner_outputs(self) -> None:
+        action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        self.assertRegex(action_text, r'(?m)^\s*using:\s*["\']?composite["\']?\s*$')
+
+        required_inputs = (
+            "path:",
+            "changed-since:",
+            "format:",
+            "strict:",
+            "fail-on:",
+            "min-score:",
+            "baseline:",
+            "ignore-rule:",
+            "only-rule:",
+            "verify-integrity:",
+            "base-ref:",
+            "sarif-file:",
+            "python-version:",
+        )
+        for key in required_inputs:
+            self.assertIn(f"  {key}", action_text)
+
+        required_outputs = (
+            "grade:",
+            "score:",
+            "ci-findings:",
+            "test-findings:",
+            "sarif-file:",
+        )
+        for key in required_outputs:
+            self.assertIn(f"  {key}", action_text)
+
+        # Security invariant: zero ${{ inputs.* }} or ${{ github.* }} inside any run: block.
+        lines = action_text.splitlines()
+        in_run_block = False
+        run_indent = 0
+        run_lines: list[str] = []
+        for line in lines:
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if in_run_block:
+                if stripped and indent <= run_indent:
+                    in_run_block = False
+                else:
+                    run_lines.append(line)
+                    continue
+            if stripped.startswith("run:"):
+                after = stripped[4:].strip()
+                if after in {"|", "|-", "|+", ">", ">-", ">+"}:
+                    in_run_block = True
+                    run_indent = indent
+                elif after:
+                    run_lines.append(after)
+        self.assertGreater(len(run_lines), 10)
+        run_body = "\n".join(run_lines)
+        self.assertNotRegex(run_body, r"\$\{\{\s*(?:inputs|github)\.")
+
+        # Extract the embedded PYEOF runner and execute it against a real temp repo.
+        match = re.search(r"<<'PYEOF'\n(.*?)\n\s*PYEOF\s*$", action_text, re.S | re.M)
+        self.assertIsNotNone(match, "Missing single-quoted PYEOF runner block in action.yml")
+        raw_script = match.group(1)
+        non_empty_indents = [len(ln) - len(ln.lstrip()) for ln in raw_script.splitlines() if ln.strip()]
+        min_indent = min(non_empty_indents)
+        runner_code = "\n".join(ln[min_indent:] if len(ln) >= min_indent else "" for ln in raw_script.splitlines())
+
+        def run_embedded_action(env_overrides: dict[str, str]) -> tuple[int, str, str]:
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            code_obj = compile(runner_code, "action.yml", "exec")
+            with mock.patch.dict(os.environ, env_overrides, clear=False):
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    try:
+                        exec(code_obj, {"__name__": "__main__"})
+                        rc = 0
+                    except SystemExit as exc:
+                        rc = exc.code if isinstance(exc.code, int) else 1
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest || true\n",
+                encoding="utf-8",
+            )
+            gh_output = root / "github_output.txt"
+            gh_summary = root / "github_summary.md"
+            sarif_out = root / "reports" / "greenlight.sarif"
+            env_overrides = {
+                "ACTION_PATH": str(REPO_ROOT),
+                "INPUT_PATH": str(root),
+                "INPUT_CHANGED_SINCE": "",
+                "INPUT_FORMAT": "github",
+                "INPUT_STRICT": "true",
+                "INPUT_FAIL_ON": "",
+                "INPUT_MIN_SCORE": "",
+                "INPUT_BASELINE": "",
+                "INPUT_IGNORE_RULE": "missing-timeout-minutes\nmissing-concurrency",
+                "INPUT_ONLY_RULE": "",
+                "INPUT_VERIFY_INTEGRITY": "false",
+                "INPUT_BASE_REF": "",
+                "INPUT_SARIF_FILE": str(sarif_out),
+                "INPUT_MODE": "audit",
+                "INPUT_BASE": "",
+                "PR_BASE_SHA": "",
+                "PUSH_BEFORE_SHA": "",
+                "GITHUB_OUTPUT": str(gh_output),
+                "GITHUB_STEP_SUMMARY": str(gh_summary),
+            }
+            rc, stdout_text, stderr_text = run_embedded_action(env_overrides)
+            self.assertEqual(rc, 1, stderr_text)
+            self.assertIn("::error file=.github/workflows/ci.yml", stdout_text)
+            self.assertIn("title=ci-masked-failure", stdout_text)
+
+            out_kv = dict(
+                line.split("=", 1)
+                for line in gh_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertIn(out_kv["grade"], {"A", "B", "C", "D", "F"})
+            self.assertLess(int(out_kv["score"]), 100)
+            self.assertEqual(int(out_kv["ci-findings"]), 1)
+            self.assertEqual(int(out_kv["test-findings"]), 0)
+            self.assertEqual(out_kv["sarif-file"], str(sarif_out))
+
+            self.assertTrue(sarif_out.is_file())
+            sarif_doc = json.loads(sarif_out.read_text(encoding="utf-8"))
+            self.assertEqual(sarif_doc["version"], "2.1.0")
+            self.assertEqual(sarif_doc["runs"][0]["results"][0]["ruleId"], "ci-masked-failure")
+            self.assertIn("Greenlight audit", gh_summary.read_text(encoding="utf-8"))
+
+            # Verify shell-metacharacter input is treated literally and never executed.
+            pwn_marker = root / "pwned.txt"
+            env_safe = dict(env_overrides)
+            env_safe["INPUT_IGNORE_RULE"] = f"ci-masked-failure; touch {pwn_marker}"
+            env_safe["INPUT_STRICT"] = "false"
+            gh_output.write_text("", encoding="utf-8")
+            rc_safe, _safe_out, safe_err = run_embedded_action(env_safe)
+            self.assertEqual(rc_safe, 0, safe_err)
+            self.assertFalse(pwn_marker.exists())
+
+    def test_demo_guardrail_svg_valid_and_referenced_in_readme(self) -> None:
+        svg_path = REPO_ROOT / "docs" / "demo-guardrail.svg"
+        self.assertTrue(svg_path.is_file(), "Missing docs/demo-guardrail.svg")
+        tree = ET.parse(svg_path)
+        self.assertTrue(tree.getroot().tag.endswith("svg"))
+        svg_text = svg_path.read_text(encoding="utf-8")
+        self.assertIn("PreToolUse", svg_text)
+        self.assertIn("jest -u", svg_text)
+        self.assertIn("12ms", svg_text)
+        self.assertIn("prefers-reduced-motion", svg_text)
+        self.assertNotIn("\u2014", svg_text)
+        self.assertNotIn("\u2013", svg_text)
+
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/demo-guardrail.svg", readme_text)
+        self.assertIn("JaviCKP/greenlight@v3", readme_text)
+        self.assertIn("greenlight init", readme_text)
 
 
 if __name__ == "__main__":

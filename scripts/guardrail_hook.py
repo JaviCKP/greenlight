@@ -1956,5 +1956,9 @@ def main(stdin_text: str | None = None, argv: list[str] | None = None) -> int:
     return 0
 
 
+def cli() -> int:
+    return main(argv=sys.argv[1:] or None)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(argv=sys.argv[1:]))
+    raise SystemExit(cli())

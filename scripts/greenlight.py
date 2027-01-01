@@ -11,6 +11,7 @@ Usage:
     python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown,github} | --json] [--output PATH] [--summary] [--strict] [--top N]
     python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
     python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
+    python scripts/greenlight.py init [path] [--hooks [--block] [--log]] [--config] [--ci] [--all] [--dry-run] [--force]
 """
 
 from __future__ import annotations
@@ -798,9 +799,421 @@ def format_github_annotations(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
+_GUARDRAIL_MATCHER = "Edit|MultiEdit|Write|Bash"
+_GUARDRAIL_HOOK_CMD_RE = re.compile(
+    r"(?:guardrail_hook\.py|greenlight_ci\.guardrail_hook|greenlight-guardrail|\bgreenlight(?:-ci)?\s+guardrail\b)",
+    re.I,
+)
+
+
+def _resolve_guardrail_command(root: Path) -> str:
+    """Return a cross-platform guardrail hook command with zero machine-specific paths."""
+    if (root / "scripts" / "guardrail_hook.py").is_file():
+        return "python -B scripts/guardrail_hook.py"
+    return "greenlight-ci guardrail"
+
+
+def _is_greenlight_hook_command(command: str) -> bool:
+    return bool(_GUARDRAIL_HOOK_CMD_RE.search(command))
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _ensure_no_symlink_in_relpath(root: Path, rel: Path) -> None:
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_symlink_or_junction(cur):
+            raise ValueError(f"refusing to read or write symlink: {cur}")
+
+
+def _merge_claude_settings(
+    settings_path: Path,
+    hook_command: str,
+    *,
+    block: bool = False,
+    log: bool = False,
+    force: bool = False,
+) -> tuple[str, str, str]:
+    """Build merged .claude/settings.json content without clobbering existing keys or hooks.
+
+    Returns (action, new_text, detail) where action is 'create', 'update', or 'unchanged'.
+    """
+    existed = settings_path.exists()
+    original_text = ""
+    if existed:
+        if not settings_path.is_file():
+            raise ValueError(f"expected a regular file at {settings_path}")
+        original_text = settings_path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(original_text)
+        except ValueError as exc:
+            raise ValueError(f"malformed JSON in {settings_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"malformed JSON in {settings_path}: top-level value must be a JSON object")
+    else:
+        data = {}
+
+    hooks = data.get("hooks")
+    if hooks is None:
+        hooks = {}
+        data["hooks"] = hooks
+    elif not isinstance(hooks, dict):
+        raise ValueError(f"malformed JSON in {settings_path}: 'hooks' must be a JSON object")
+
+    events_added: list[str] = []
+    events_updated: list[str] = []
+    for event_name in ("PreToolUse", "PostToolUse"):
+        event_entries = hooks.get(event_name)
+        if event_entries is None:
+            event_entries = []
+            hooks[event_name] = event_entries
+        elif not isinstance(event_entries, list):
+            raise ValueError(
+                f"malformed JSON in {settings_path}: 'hooks.{event_name}' must be a JSON list"
+            )
+
+        found_existing = False
+        for entry in event_entries:
+            if not isinstance(entry, dict):
+                continue
+            inner_hooks = entry.get("hooks")
+            if not isinstance(inner_hooks, list):
+                continue
+            for item in inner_hooks:
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "command"
+                    and isinstance(item.get("command"), str)
+                    and _is_greenlight_hook_command(item["command"])
+                ):
+                    found_existing = True
+                    if force and item["command"] != hook_command:
+                        item["command"] = hook_command
+                        events_updated.append(event_name)
+
+        if not found_existing:
+            event_entries.append(
+                {
+                    "matcher": _GUARDRAIL_MATCHER,
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hook_command,
+                        }
+                    ],
+                }
+            )
+            events_added.append(event_name)
+
+    env_updates: list[str] = []
+    if block or log:
+        env_map = data.get("env")
+        if env_map is None:
+            env_map = {}
+            data["env"] = env_map
+        elif not isinstance(env_map, dict):
+            raise ValueError(f"malformed JSON in {settings_path}: 'env' must be a JSON object")
+        if block and env_map.get("GREENLIGHT_GUARDRAIL_BLOCK") != "1":
+            env_map["GREENLIGHT_GUARDRAIL_BLOCK"] = "1"
+            env_updates.append("GREENLIGHT_GUARDRAIL_BLOCK=1")
+        if log and env_map.get("GREENLIGHT_GUARDRAIL_LOG") != "1":
+            env_map["GREENLIGHT_GUARDRAIL_LOG"] = "1"
+            env_updates.append("GREENLIGHT_GUARDRAIL_LOG=1")
+
+    new_text = json.dumps(data, indent=2) + "\n"
+
+    changed = (not existed) or bool(events_added or events_updated or env_updates)
+    if not existed:
+        action = "create"
+    elif changed and new_text != original_text:
+        action = "update"
+    else:
+        action = "unchanged"
+        new_text = original_text
+
+    details: list[str] = []
+    if events_added:
+        details.append("added " + " + ".join(events_added))
+    if events_updated:
+        details.append("updated " + " + ".join(events_updated))
+    if env_updates:
+        details.append(", ".join(env_updates))
+    if not details:
+        details.append("PreToolUse + PostToolUse guardrail hooks already configured")
+    return action, new_text, "; ".join(details)
+
+
+def _render_starter_config(stack_data: dict[str, Any]) -> str:
+    """Render a starter .greenlight.toml using detected repository stack metadata."""
+    def _clean_comment(value: str) -> str:
+        return " ".join(str(value).splitlines()).strip()
+
+    stacks = ", ".join(stack_data.get("stacks", {}).keys()) or "none"
+    runners = ", ".join(stack_data.get("runners", {}).keys())
+    dbs = ", ".join(stack_data.get("db_and_containers", {}).keys())
+    wf_count = len(stack_data.get("ci_workflows", []))
+
+    meta = [f"stacks: {stacks}"]
+    if runners:
+        meta.append(f"runners: {runners}")
+    if dbs:
+        meta.append(f"db: {dbs}")
+    meta.append(f"workflows: {wf_count}")
+
+    lines = [
+        "# Greenlight repository configuration (https://github.com/JaviCKP/greenlight)",
+        f"# Detected: {_clean_comment(' | '.join(meta))}",
+    ]
+    baseline_cmds = stack_data.get("baseline_commands", {})
+    if isinstance(baseline_cmds, dict) and baseline_cmds:
+        for stack_name, cmd_map in baseline_cmds.items():
+            if not isinstance(cmd_map, dict):
+                continue
+            base_cmd = cmd_map.get("baseline")
+            if base_cmd:
+                lines.append(f"# Baseline ({_clean_comment(stack_name)}): {_clean_comment(base_cmd)}")
+            affected_cmd = cmd_map.get("affected_pr")
+            if affected_cmd:
+                lines.append(f"# Affected PR ({_clean_comment(stack_name)}): {_clean_comment(affected_cmd)}")
+
+    lines.extend([
+        "#",
+        "# Ignore specific rule IDs repo-wide (list rules with: greenlight --list-rules)",
+        "ignore_rules = []",
+        "",
+        "# Adopt strict mode incrementally with an audit baseline:",
+        "#   greenlight . --write-baseline .greenlight-audit-baseline.json",
+        '# baseline = ".greenlight-audit-baseline.json"',
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _render_ci_workflow() -> str:
+    """Render a Grade-A .github/workflows/greenlight.yml using JaviCKP/greenlight@v3."""
+    return (
+        "name: Greenlight\n"
+        "\n"
+        "on:\n"
+        "  pull_request:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "\n"
+        "concurrency:\n"
+        "  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}\n"
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+        "\n"
+        "jobs:\n"
+        "  greenlight:\n"
+        "    name: Greenlight CI & Test Audit\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v7\n"
+        "      - uses: JaviCKP/greenlight@v3\n"
+        "        with:\n"
+        "          changed-since: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}\n"
+        "          format: github\n"
+        '          strict: "true"\n'
+    )
+
+
+def run_init(
+    target: Path,
+    *,
+    hooks: bool = False,
+    block: bool = False,
+    log: bool = False,
+    config: bool = False,
+    ci: bool = False,
+    dry_run: bool = False,
+    force: bool = False,
+) -> list[dict[str, str]]:
+    """Plan and optionally apply Greenlight repository setup files."""
+    root = target.resolve()
+    planned: list[tuple[Path, str, str | None, str]] = []
+
+    if hooks:
+        rel = Path(".claude") / "settings.json"
+        _ensure_no_symlink_in_relpath(root, rel)
+        settings_path = root / rel
+        hook_cmd = _resolve_guardrail_command(root)
+        action, new_text, detail = _merge_claude_settings(
+            settings_path,
+            hook_cmd,
+            block=block,
+            log=log,
+            force=force,
+        )
+        planned.append((settings_path, action, new_text if action in {"create", "update"} else None, detail))
+
+    if config:
+        rel = Path(".greenlight.toml")
+        _ensure_no_symlink_in_relpath(root, rel)
+        config_path = root / rel
+        if config_path.exists() and not config_path.is_file():
+            raise ValueError(f"expected a regular file at {config_path}")
+        stack_data = detect_stack.detect_repo(root)
+        stacks_label = ", ".join(stack_data.get("stacks", {}).keys()) or "generic"
+        if config_path.exists() and not force:
+            planned.append((config_path, "skip", None, "already exists (use --force to overwrite)"))
+        else:
+            new_text = _render_starter_config(stack_data)
+            existed = config_path.exists()
+            if existed and config_path.read_text(encoding="utf-8") == new_text:
+                planned.append((config_path, "unchanged", None, f"up to date (detected: {stacks_label})"))
+            else:
+                action = "update" if existed else "create"
+                planned.append((config_path, action, new_text, f"starter config (detected: {stacks_label})"))
+
+    if ci:
+        rel = Path(".github") / "workflows" / "greenlight.yml"
+        _ensure_no_symlink_in_relpath(root, rel)
+        workflow_path = root / rel
+        if workflow_path.exists() and not workflow_path.is_file():
+            raise ValueError(f"expected a regular file at {workflow_path}")
+        if workflow_path.exists() and not force:
+            planned.append((workflow_path, "skip", None, "already exists (use --force to overwrite)"))
+        else:
+            new_text = _render_ci_workflow()
+            existed = workflow_path.exists()
+            if existed and workflow_path.read_text(encoding="utf-8") == new_text:
+                planned.append((workflow_path, "unchanged", None, "up to date (JaviCKP/greenlight@v3)"))
+            else:
+                action = "update" if existed else "create"
+                planned.append((workflow_path, action, new_text, "JaviCKP/greenlight@v3 (--changed-since + --format github)"))
+
+    if not dry_run:
+        for file_path, action, content, _detail in planned:
+            if content is None or action not in {"create", "update"}:
+                continue
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            with file_path.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+
+    return [
+        {
+            "path": file_path.relative_to(root).as_posix(),
+            "action": action,
+            "detail": detail,
+        }
+        for file_path, action, _content, detail in planned
+    ]
+
+
+def _main_init(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Run Greenlight's unified stack, CI, test-suite, and optional live CI history audit in one command."
+        prog="greenlight init",
+        description="Auto-configure Claude Code guardrail hooks, .greenlight.toml, and GitHub Actions CI.",
+    )
+    greenlight_config.add_version_option(parser)
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Target repository directory (default: current directory).",
+    )
+    parser.add_argument(
+        "--hooks",
+        action="store_true",
+        help="Wire PreToolUse and PostToolUse guardrail hooks into .claude/settings.json.",
+    )
+    parser.add_argument(
+        "--block",
+        action="store_true",
+        help="Set GREENLIGHT_GUARDRAIL_BLOCK=1 in .claude/settings.json env for hard blocking.",
+    )
+    parser.add_argument(
+        "--log",
+        action="store_true",
+        help="Set GREENLIGHT_GUARDRAIL_LOG=1 in .claude/settings.json env for JSONL audit logs.",
+    )
+    parser.add_argument(
+        "--config",
+        action="store_true",
+        help="Generate a starter .greenlight.toml using detected repository stack metadata.",
+    )
+    parser.add_argument(
+        "--ci",
+        action="store_true",
+        help="Generate .github/workflows/greenlight.yml using JaviCKP/greenlight@v3.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Configure hooks, .greenlight.toml, and GitHub Actions workflow.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned file changes without writing anything to disk.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing generated files and refresh Greenlight hook commands.",
+    )
+    args = parser.parse_args(argv)
+
+    target = Path(args.path)
+    if not target.is_dir():
+        print(f"error: target directory not found: {target}", file=sys.stderr)
+        return 2
+
+    if args.all:
+        do_hooks = do_config = do_ci = True
+    elif args.hooks or args.config or args.ci:
+        do_hooks = args.hooks or args.block or args.log
+        do_config = args.config
+        do_ci = args.ci
+    elif args.block or args.log:
+        do_hooks = True
+        do_config = False
+        do_ci = False
+    else:
+        do_hooks = do_config = do_ci = True
+
+    try:
+        actions = run_init(
+            target,
+            hooks=do_hooks,
+            block=args.block,
+            log=args.log,
+            config=do_config,
+            ci=do_ci,
+            dry_run=args.dry_run,
+            force=args.force,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    header_mode = " (dry-run)" if args.dry_run else ""
+    print(f"Greenlight init{header_mode} for {target.resolve()}")
+    prefix = "[dry-run] " if args.dry_run else ""
+    for item in actions:
+        print(f"  {prefix}{item['action']:9s} {item['path']} ({item['detail']})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "init":
+        return _main_init(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "guardrail":
+        import guardrail_hook  # noqa: E402
+
+        return guardrail_hook.main(argv=raw_argv[1:] or None)
+
+    parser = argparse.ArgumentParser(
+        description="Run Greenlight's unified stack, CI, test-suite, and optional live CI history audit in one command.",
+        epilog="Subcommands: `greenlight init [path] [--all|--hooks|--config|--ci] [--dry-run] [--force]` (use `./init` or `-- init` to audit a folder named `init`).",
     )
     greenlight_config.add_version_option(parser)
     parser.add_argument(
@@ -870,7 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
     greenlight_config.add_ignore_options(parser)
     greenlight_config.add_changed_since_option(parser)
     parser.add_argument("-o", "--output", metavar="PATH", help="Write the report to PATH (UTF-8) instead of stdout.")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if args.list_rules:
         catalog = {
             category: [

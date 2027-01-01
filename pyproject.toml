@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "greenlight-ci"
-version = "2.9.0"
+version = "3.0.0"
 description = "Zero-dependency CI bottleneck auditor, live GitHub Actions critical-path telemetry, static test-suite speed auditor, and Rule #2 test integrity gate."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -52,6 +52,7 @@ greenlight-history = "greenlight_ci.ci_history:main"
 greenlight-verify = "greenlight_ci.verify_integrity:main"
 greenlight-audit-ci = "greenlight_ci.audit_ci:main"
 greenlight-audit-tests = "greenlight_ci.audit_tests:main"
+greenlight-guardrail = "greenlight_ci.guardrail_hook:cli"
 
 [tool.setuptools]
 packages = ["greenlight_ci"]

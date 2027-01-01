@@ -29,8 +29,11 @@ jobs:
           import os, pathlib
           tag = os.environ["RELEASE_TAG"]
           p = pathlib.Path("README.md")
-          base = f"https://raw.githubusercontent.com/JaviCKP/greenlight/{tag}/assets/"
-          p.write_text(p.read_text(encoding="utf-8").replace("src=\"assets/", f"src=\"{base}"), encoding="utf-8")
+          text = p.read_text(encoding="utf-8")
+          for folder in ("assets", "docs"):
+              base = f"https://raw.githubusercontent.com/JaviCKP/greenlight/{tag}/{folder}/"
+              text = text.replace(f"src=\"{folder}/", f"src=\"{base}")
+          p.write_text(text, encoding="utf-8")
           '
       - name: Build sdist and wheel
         run: uv build

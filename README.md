@@ -10,10 +10,76 @@
 </p>
 
 greenlight (`greenlight-ci`) is a zero-dependency CI critical-path profiler,
-test-suite speed auditor, and anti-cheat test guardrail — available as an
-instant CLI (`uvx greenlight-ci`), a GitHub Action (`JaviCKP/greenlight@v2`),
-and an agent plugin for Claude Code, Cursor, Codex, OpenCode, Windsurf,
-Copilot and Antigravity.
+test-suite speed auditor, and real-time anti-cheat test guardrail. Run it as an
+instant CLI (`uvx greenlight-ci`), a 3-line GitHub Action
+(`JaviCKP/greenlight@v3`), or an agent plugin for Claude Code, Cursor, Codex,
+OpenCode, Windsurf, Copilot and Antigravity.
+
+<p align="center">
+  <img src="docs/demo-guardrail.svg" alt="greenlight PreToolUse anti-cheat block catching jest -u and a weakened assertion in 12ms alongside unified audit output" width="100%">
+</p>
+
+## 10-Second Adoption
+
+**1. Auto-configure hooks, `.greenlight.toml`, and CI in one command:**
+
+```sh
+uvx greenlight-ci init --all --block
+```
+
+Or run an instant zero-install audit on your repo (or any public GitHub repo):
+
+```sh
+uvx greenlight-ci .
+uvx greenlight-ci withastro/astro
+uvx --from greenlight-ci greenlight-history --repo pydantic/pydantic --workflow ci.yml --limit 10
+```
+
+**2. Drop into GitHub Actions (3 lines of YAML for PR annotations + Job Summary):**
+
+```yaml
+- uses: JaviCKP/greenlight@v3
+  with:
+    changed-since: origin/${{ github.base_ref }}
+```
+
+Want GitHub Code Scanning SARIF alerts and Rule #2 test integrity checks too?
+
+```yaml
+- uses: JaviCKP/greenlight@v3
+  id: greenlight
+  with:
+    changed-since: origin/${{ github.base_ref }}
+    format: github
+    sarif-file: greenlight.sarif
+    verify-integrity: "true"
+- uses: github/codeql-action/upload-sarif@v3
+  if: always() && steps.greenlight.outputs.sarif-file != ''
+  with:
+    sarif_file: ${{ steps.greenlight.outputs.sarif-file }}
+```
+
+The action exposes outputs `grade`, `score`, `ci-findings`, `test-findings`, and
+`sarif-file`, and supports `path`, `changed-since`, `format` (`github`, `text`,
+`text-compact`, `markdown`, `json`, `sarif`), `strict`, `fail-on`, `min-score`,
+`baseline`, `ignore-rule`, `only-rule`, `verify-integrity`, `base-ref`,
+`sarif-file`, and `python-version`.
+
+**3. Fine-grained `greenlight init` flags:**
+
+```sh
+greenlight init --hooks --block --log   # merge PreToolUse + PostToolUse into .claude/settings.json
+greenlight init --config                # generate starter .greenlight.toml from detected stack
+greenlight init --ci                    # generate .github/workflows/greenlight.yml (JaviCKP/greenlight@v3)
+greenlight init --all --dry-run         # preview every change with zero writes
+greenlight init --all --force           # overwrite existing generated files
+```
+
+Existing `.claude/settings.json` keys and custom hooks are preserved, re-runs are
+idempotent with zero duplicates, and malformed JSON fails cleanly without touching
+any file. To audit a directory literally named `init`, pass `./init` or `-- init`.
+
+---
 
 It exists because "make the tests faster" usually goes like this. The agent finds
 one slow fixture, shaves 15%, and calls it done. You ask again; it finds an N+1
@@ -22,27 +88,15 @@ query. You ask again; it finds the font cache. Three rounds later CI still takes
 why setup takes 50% of every job.
 
 greenlight measures **real CI runs** (`ci_history.py`) alongside all five static
-layers — harness, database, hot code, scheduling/affected-tests, CI & Dockerfiles
-— hands you **one plan separating measured CI telemetry from static estimates**
+layers (harness, database, hot code, scheduling/affected-tests, CI & Dockerfiles),
+hands you **one plan separating measured CI telemetry from static estimates**
 before editing a file, and runs structural + runner-collection integrity checks
 (`verify_integrity.py`) to catch deleted tests, weakened assertions, skips,
 exclusions, or inflated retries when it finishes.
 
-<p align="center">
-  <img src="assets/demo.svg" alt="greenlight terminal demo: instant CI scorecard and Rule #2 anti-cheat guardrail" width="100%">
-</p>
+## Install Agent Skills & Local Hooks
 
-## Quickstart (30 seconds, zero clone)
-
-1. **Audit your repo — or any public GitHub repo — right now (zero install):**
-
-```sh
-uvx greenlight-ci .
-uvx greenlight-ci withastro/astro
-uvx --from greenlight-ci greenlight-history --repo pydantic/pydantic --workflow ci.yml --limit 10
-```
-
-2. **Install agent skills & real-time anti-cheat hook:**
+1. **Install agent skills & real-time anti-cheat hook:**
 
 With the [skills CLI](https://skills.sh) (Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot):
 
@@ -68,15 +122,7 @@ git clone https://github.com/JaviCKP/greenlight.git /tmp/greenlight
 mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
 ```
 
-3. **Enforce in GitHub Actions (CI Scorecard + Rule #2 Test Integrity Gate on PRs):**
-
-```yaml
-- uses: JaviCKP/greenlight@v2
-  with:
-    mode: both # posts scorecard to Job Summary + blocks deleted/weakened assertions
-```
-
-4. **Run the local checks with pre-commit:** add this to your `.pre-commit-config.yaml`:
+2. **Run the local checks with pre-commit:** add this to your `.pre-commit-config.yaml`:
 
 ```yaml
 repos:
@@ -338,8 +384,9 @@ Each `SKILL.md` is a short router (~110 lines). It loads only the playbooks that
 .claude-plugin/        plugin and marketplace manifests for Claude Code
 plugin.json            Antigravity manifest
 pyproject.toml         zero-dependency greenlight-ci PyPI package & CLI entrypoints
-action.yml             composite GitHub Action (CI scorecard + Rule #2 PR gate)
+action.yml             composite GitHub Action (PR annotations, SARIF, Rule #2 gate)
 commands/              /greenlight:audit, /greenlight:ci, /greenlight:brittle
+docs/                  demo-guardrail.svg visual terminal demo
 hooks/                 auto-discovered PostToolUse anti-cheat guardrail hook
 scripts/               greenlight.py, ci_history.py, verify_integrity.py,
                        detect_stack.py, audit_ci.py, audit_tests.py,

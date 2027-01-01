@@ -1,5 +1,5 @@
 name: "Greenlight CI Speed & Test Integrity Gate"
-description: "Run Greenlight's zero-dependency CI bottleneck & test-suite speed audit and/or Rule #2 test integrity gate."
+description: "Run Greenlight's zero-dependency CI bottleneck & test-suite speed audit, PR annotations, SARIF output, and Rule #2 test integrity gate."
 author: "JaviCKP"
 
 branding:
@@ -7,143 +7,405 @@ branding:
   color: "green"
 
 inputs:
-  mode:
-    description: "Check mode to run: 'audit', 'verify', or 'both'."
-    required: false
-    default: "both"
   path:
     description: "Target repository directory to scan."
     required: false
     default: "."
-  base:
-    description: "Git ref to compare against in 'verify' mode (defaults to pull_request.base.sha or HEAD)."
+  changed-since:
+    description: "Optional Git ref to scope the audit to changed files (for example, origin/main or the pull request base ref)."
     required: false
     default: ""
+  format:
+    description: "Output format: 'github', 'text', 'text-compact', 'markdown', 'json', or 'sarif'."
+    required: false
+    default: "github"
   strict:
     description: "Fail the step when audit reports CI findings or high-severity test findings ('true' or 'false')."
     required: false
+    default: "true"
+  fail-on:
+    description: "Optional minimum severity threshold to fail on: 'high', 'medium', or 'low' (overrides strict when set)."
+    required: false
+    default: ""
+  min-score:
+    description: "Optional minimum audit score (0-100); fail if score falls below this threshold."
+    required: false
+    default: ""
+  baseline:
+    description: "Optional path to an audit baseline JSON file (--audit-baseline)."
+    required: false
+    default: ""
+  ignore-rule:
+    description: "Optional comma- or newline-separated rule IDs to ignore."
+    required: false
+    default: ""
+  only-rule:
+    description: "Optional comma- or newline-separated rule IDs to include exclusively."
+    required: false
+    default: ""
+  verify-integrity:
+    description: "Run Greenlight Rule #2 test integrity verification against base-ref ('true' or 'false')."
+    required: false
     default: "false"
+  base-ref:
+    description: "Git ref to compare against when verify-integrity is enabled (defaults to pull_request.base.sha, push before SHA, HEAD~1, or HEAD)."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Optional file path where a SARIF 2.1.0 report will be written for github/codeql-action/upload-sarif."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to configure with actions/setup-python (set empty string to use host Python 3.10+)."
+    required: false
+    default: "3.12"
+  mode:
+    description: "Legacy v2 check mode ('audit', 'verify', or 'both'). Prefer verify-integrity for v3 workflows."
+    required: false
+    default: "audit"
+  base:
+    description: "Legacy v2 alias for base-ref."
+    required: false
+    default: ""
+
+outputs:
+  grade:
+    description: "Calibrated Greenlight audit grade (A through F)."
+    value: ${{ steps.greenlight.outputs.grade }}
+  score:
+    description: "Calibrated Greenlight audit score (0 to 100)."
+    value: ${{ steps.greenlight.outputs.score }}
+  ci-findings:
+    description: "Number of reported CI bottleneck findings after filtering."
+    value: ${{ steps.greenlight.outputs.ci-findings }}
+  test-findings:
+    description: "Number of reported static test-suite findings after filtering."
+    value: ${{ steps.greenlight.outputs.test-findings }}
+  sarif-file:
+    description: "Path to the written SARIF 2.1.0 file when sarif-file input is set."
+    value: ${{ steps.greenlight.outputs.sarif-file }}
 
 runs:
   using: "composite"
   steps:
+    - name: Set up Python
+      if: inputs.python-version != ''
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
     - name: Run Greenlight
+      id: greenlight
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        INPUT_MODE: ${{ inputs.mode }}
         INPUT_PATH: ${{ inputs.path }}
-        INPUT_BASE: ${{ inputs.base }}
+        INPUT_CHANGED_SINCE: ${{ inputs.changed-since }}
+        INPUT_FORMAT: ${{ inputs.format }}
         INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_IGNORE_RULE: ${{ inputs.ignore-rule }}
+        INPUT_ONLY_RULE: ${{ inputs.only-rule }}
+        INPUT_VERIFY_INTEGRITY: ${{ inputs.verify-integrity }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_BASE: ${{ inputs.base }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PUSH_BEFORE_SHA: ${{ github.event.before }}
       run: |
         set -euo pipefail
 
-        PYTHON_BIN=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
-        if [ -z "${PYTHON_BIN}" ] || ! "${PYTHON_BIN}" --version >/dev/null 2>&1; then
-          PYTHON_BIN=$(command -v python 2>/dev/null || true)
-        fi
-        if [ -z "${PYTHON_BIN}" ] || ! "${PYTHON_BIN}" --version >/dev/null 2>&1; then
+        PYTHON_BIN=""
+        for candidate in python3 python; do
+          if bin_path=$(command -v "${candidate}" 2>/dev/null) && "${bin_path}" -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
+            PYTHON_BIN="${bin_path}"
+            break
+          fi
+        done
+        if [ -z "${PYTHON_BIN}" ]; then
           echo "error: Python 3.10+ executable not found on PATH" >&2
           exit 2
         fi
-        EXIT_CODE=0
 
-        case "${INPUT_MODE}" in
-          audit|verify|both) ;;
-          *)
-            echo "error: invalid mode '${INPUT_MODE}' (expected 'audit', 'verify', or 'both')" >&2
-            exit 2
-            ;;
-        esac
+        "${PYTHON_BIN}" -B - <<'PYEOF'
+        import json
+        import os
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
 
-        STRICT_ENABLED=0
-        case "${INPUT_STRICT}" in
-          true|TRUE|True)
-            STRICT_ENABLED=1
-            ;;
-          false|FALSE|False|"")
-            STRICT_ENABLED=0
-            ;;
-          *)
-            echo "error: invalid strict '${INPUT_STRICT}' (expected 'true' or 'false')" >&2
-            exit 2
-            ;;
-        esac
+        action_path = Path(os.environ["ACTION_PATH"]).resolve()
+        scripts_dir = action_path / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
 
-        append_summary() {
-          local heading="$1"
-          local logfile="$2"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            {
-              printf '### %s\n\n' "${heading}"
-              printf '```text\n'
-              cat "${logfile}"
-              if [ -s "${logfile}" ] && [ -n "$(tail -c 1 "${logfile}")" ]; then
-                printf '\n'
-              fi
-              printf '```\n\n'
-            } >> "${GITHUB_STEP_SUMMARY}"
-          fi
+        import greenlight  # noqa: E402
+
+
+        def parse_bool(raw: str, name: str, *, default: bool) -> bool:
+            val = raw.strip().lower()
+            if not val:
+                return default
+            if val == "true":
+                return True
+            if val == "false":
+                return False
+            print(f"error: invalid {name} '{raw}' (expected 'true' or 'false')", file=sys.stderr)
+            raise SystemExit(2)
+
+
+        def split_rules(raw: str) -> list[str]:
+            return [item.strip() for item in re.split(r"[\r\n,]+", raw) if item.strip()]
+
+
+        def write_github_outputs(values: dict[str, str]) -> None:
+            out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+            if not out_path:
+                return
+            with Path(out_path).open("a", encoding="utf-8", newline="\n") as fh:
+                for key, value in values.items():
+                    clean = str(value).replace("\r", " ").replace("\n", " ")
+                    fh.write(f"{key}={clean}\n")
+
+
+        def append_summary(markdown_block: str) -> None:
+            summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+            if not summary_path:
+                return
+            with Path(summary_path).open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(markdown_block.rstrip("\n") + "\n\n")
+
+
+        def ensure_git_ref(repo_path: str, ref: str) -> bool:
+            if not ref or ref.startswith("-"):
+                return False
+            check = subprocess.run(
+                ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if check.returncode == 0:
+                return True
+            if ref.startswith("origin/"):
+                branch = ref[len("origin/"):]
+                if branch and not branch.startswith("-"):
+                    subprocess.run(
+                        [
+                            "git", "-C", repo_path, "fetch", "--no-tags", "--depth=1",
+                            "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+            else:
+                subprocess.run(
+                    ["git", "-C", repo_path, "fetch", "--no-tags", "--depth=1", "origin", "--", ref],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            recheck = subprocess.run(
+                ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return recheck.returncode == 0
+
+
+        target_path = os.environ.get("INPUT_PATH", ".").strip() or "."
+        changed_since = os.environ.get("INPUT_CHANGED_SINCE", "").strip()
+        fmt = (os.environ.get("INPUT_FORMAT", "github").strip() or "github").lower()
+        strict = parse_bool(os.environ.get("INPUT_STRICT", "true"), "strict", default=True)
+        fail_on = os.environ.get("INPUT_FAIL_ON", "").strip().lower()
+        min_score = os.environ.get("INPUT_MIN_SCORE", "").strip()
+        baseline = os.environ.get("INPUT_BASELINE", "").strip()
+        ignore_rules = split_rules(os.environ.get("INPUT_IGNORE_RULE", ""))
+        only_rules = split_rules(os.environ.get("INPUT_ONLY_RULE", ""))
+        verify_integrity = parse_bool(
+            os.environ.get("INPUT_VERIFY_INTEGRITY", "false"),
+            "verify-integrity",
+            default=False,
+        )
+        base_ref_input = os.environ.get("INPUT_BASE_REF", "").strip() or os.environ.get("INPUT_BASE", "").strip()
+        sarif_file = os.environ.get("INPUT_SARIF_FILE", "").strip()
+        mode = (os.environ.get("INPUT_MODE", "audit").strip() or "audit").lower()
+
+        if mode not in {"audit", "verify", "both"}:
+            print(f"error: invalid mode '{mode}' (expected 'audit', 'verify', or 'both')", file=sys.stderr)
+            raise SystemExit(2)
+        if fmt not in {"github", "text", "text-compact", "markdown", "json", "sarif"}:
+            print(
+                f"error: invalid format '{fmt}' (expected 'github', 'text', 'text-compact', 'markdown', 'json', or 'sarif')",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if fail_on and fail_on not in {"high", "medium", "low"}:
+            print(f"error: invalid fail-on '{fail_on}' (expected 'high', 'medium', or 'low')", file=sys.stderr)
+            raise SystemExit(2)
+        if min_score:
+            try:
+                ms_val = int(min_score)
+            except ValueError:
+                print(f"error: invalid min-score '{min_score}' (expected integer 0..100)", file=sys.stderr)
+                raise SystemExit(2)
+            if not 0 <= ms_val <= 100:
+                print(f"error: invalid min-score '{min_score}' (expected integer 0..100)", file=sys.stderr)
+                raise SystemExit(2)
+
+        run_audit_step = mode in {"audit", "both"}
+        run_verify_step = verify_integrity or mode in {"verify", "both"}
+
+        outputs: dict[str, str] = {
+            "grade": "",
+            "score": "",
+            "ci-findings": "",
+            "test-findings": "",
+            "sarif-file": "",
         }
+        exit_code = 0
 
-        TMP_DIR=$(mktemp -d)
-        trap 'rm -rf "${TMP_DIR}"' EXIT
+        if run_audit_step:
+            if changed_since:
+                ensure_git_ref(target_path, changed_since)
 
-        if [ "${INPUT_MODE}" = "audit" ] || [ "${INPUT_MODE}" = "both" ]; then
-          AUDIT_ARGS=("${ACTION_PATH}/scripts/greenlight.py")
-          if [ "${STRICT_ENABLED}" -eq 1 ]; then
-            AUDIT_ARGS+=("--strict")
-          fi
-          AUDIT_ARGS+=("--" "${INPUT_PATH}")
+            audit_cmd = [
+                sys.executable,
+                "-B",
+                str(action_path / "scripts/greenlight.py"),
+                "--format",
+                "json",
+            ]
+            if strict and not fail_on:
+                audit_cmd.append("--strict")
+            if fail_on:
+                audit_cmd.extend(["--fail-on", fail_on])
+            if min_score:
+                audit_cmd.extend(["--min-score", min_score])
+            if baseline:
+                audit_cmd.extend(["--audit-baseline", baseline])
+            if changed_since:
+                audit_cmd.extend(["--changed-since", changed_since])
+            for rule in ignore_rules:
+                audit_cmd.extend(["--ignore-rule", rule])
+            for rule in only_rules:
+                audit_cmd.extend(["--only-rule", rule])
+            audit_cmd.extend(["--", target_path])
 
-          AUDIT_LOG="${TMP_DIR}/audit.log"
-          AUDIT_RC=0
-          if "${PYTHON_BIN}" -B "${AUDIT_ARGS[@]}" 2>&1 | tee "${AUDIT_LOG}"; then
-            AUDIT_RC=0
-          else
-            AUDIT_RC=$?
-          fi
-          append_summary "Greenlight CI & Test-Suite Audit" "${AUDIT_LOG}"
-          if [ "${AUDIT_RC}" -ne 0 ] && [ "${EXIT_CODE}" -eq 0 ]; then
-            EXIT_CODE="${AUDIT_RC}"
-          fi
-        fi
+            proc = subprocess.run(
+                audit_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.stderr:
+                print(proc.stderr, file=sys.stderr, end="")
+            if proc.returncode not in {0, 1}:
+                write_github_outputs(outputs)
+                raise SystemExit(proc.returncode)
 
-        if [ "${INPUT_MODE}" = "verify" ] || [ "${INPUT_MODE}" = "both" ]; then
-          ZERO_SHA="0000000000000000000000000000000000000000"
-          if [ -n "${INPUT_BASE}" ]; then
-            BASE_REF="${INPUT_BASE}"
-          elif [ -n "${PR_BASE_SHA}" ]; then
-            BASE_REF="${PR_BASE_SHA}"
-          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "${ZERO_SHA}" ]; then
-            BASE_REF="${PUSH_BEFORE_SHA}"
-          elif git -C "${INPUT_PATH}" rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null 2>&1; then
-            BASE_REF="HEAD~1"
-          else
-            BASE_REF="HEAD"
-            echo "::warning::Greenlight verify: no prior base commit available (initial or single-commit shallow push); comparing working tree against HEAD."
-          fi
+            data = json.loads(proc.stdout)
+            sc = data["scorecard"]
+            outputs["grade"] = str(sc["grade"])
+            outputs["score"] = str(sc["score"])
+            outputs["ci-findings"] = str(sc["ci_findings"])
+            outputs["test-findings"] = str(sc["test_findings"])
 
-          if [[ "${BASE_REF}" != -* ]] && ! git -C "${INPUT_PATH}" cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
-            git -C "${INPUT_PATH}" fetch --no-tags --depth=1 origin "${BASE_REF}" >/dev/null 2>&1 || true
-          fi
+            if fmt == "github":
+                annotations = greenlight.format_github_annotations(data)
+                if annotations:
+                    print(annotations)
+                print(greenlight.format_summary(data))
+            elif fmt == "text":
+                print(greenlight.format_report(data))
+            elif fmt == "text-compact":
+                print(greenlight.format_summary(data))
+            elif fmt == "markdown":
+                print(greenlight.format_markdown(data))
+            elif fmt == "json":
+                print(json.dumps(data, indent=2))
+            elif fmt == "sarif":
+                print(greenlight.format_sarif(data))
 
-          VERIFY_LOG="${TMP_DIR}/verify.log"
-          VERIFY_RC=0
-          if "${PYTHON_BIN}" -B "${ACTION_PATH}/scripts/verify_integrity.py" verify --base="${BASE_REF}" -- "${INPUT_PATH}" 2>&1 | tee "${VERIFY_LOG}"; then
-            VERIFY_RC=0
-          else
-            VERIFY_RC=$?
-            if ! git -C "${INPUT_PATH}" cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
-              echo "hint: base ref '${BASE_REF}' is missing from this shallow clone; set 'fetch-depth: 0' on actions/checkout." | tee -a "${VERIFY_LOG}" >&2
-            fi
-          fi
-          append_summary "Greenlight Rule #2 Integrity Gate (base: ${BASE_REF})" "${VERIFY_LOG}"
-          if [ "${VERIFY_RC}" -ne 0 ] && [ "${EXIT_CODE}" -eq 0 ]; then
-            EXIT_CODE="${VERIFY_RC}"
-          fi
-        fi
+            if sarif_file:
+                sarif_path = Path(sarif_file)
+                sarif_path.parent.mkdir(parents=True, exist_ok=True)
+                sarif_path.write_text(greenlight.format_sarif(data) + "\n", encoding="utf-8", newline="\n")
+                outputs["sarif-file"] = sarif_file
 
-        exit "${EXIT_CODE}"
+            append_summary(greenlight.format_markdown(data))
+            if proc.returncode != 0 and exit_code == 0:
+                exit_code = proc.returncode
+
+        write_github_outputs(outputs)
+
+        if run_verify_step:
+            zero_sha = "0000000000000000000000000000000000000000"
+            pr_base_sha = os.environ.get("PR_BASE_SHA", "").strip()
+            push_before_sha = os.environ.get("PUSH_BEFORE_SHA", "").strip()
+            if base_ref_input:
+                base_ref = base_ref_input
+            elif pr_base_sha:
+                base_ref = pr_base_sha
+            elif push_before_sha and push_before_sha != zero_sha:
+                base_ref = push_before_sha
+            else:
+                head_prev = subprocess.run(
+                    ["git", "-C", target_path, "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if head_prev.returncode == 0:
+                    base_ref = "HEAD~1"
+                else:
+                    base_ref = "HEAD"
+                    print(
+                        "::warning::Greenlight verify: no prior base commit available (initial or single-commit shallow push); comparing working tree against HEAD."
+                    )
+
+            ref_available = ensure_git_ref(target_path, base_ref)
+            verify_cmd = [
+                sys.executable,
+                "-B",
+                str(action_path / "scripts/verify_integrity.py"),
+                "verify",
+                f"--base={base_ref}",
+                "--",
+                target_path,
+            ]
+            vproc = subprocess.run(
+                verify_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            combined_verify = (vproc.stdout or "") + (vproc.stderr or "")
+            if combined_verify:
+                print(combined_verify, end="")
+            if vproc.returncode != 0 and not ref_available:
+                hint = (
+                    f"hint: base ref '{base_ref}' is missing from this shallow clone; "
+                    "set 'fetch-depth: 0' on actions/checkout.\n"
+                )
+                print(hint, file=sys.stderr, end="")
+                combined_verify += hint
+            append_summary(
+                f"### Greenlight Rule #2 Integrity Gate (base: {base_ref})\n\n"
+                f"```text\n{combined_verify.rstrip()}\n```"
+            )
+            if vproc.returncode != 0 and exit_code == 0:
+                exit_code = vproc.returncode
+
+        raise SystemExit(exit_code)
+        PYEOF
