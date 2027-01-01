@@ -70,6 +70,8 @@ GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 PHP_TEST_RE = re.compile(r"^.+Test\.php$")
 RUBY_TEST_RE = re.compile(r"^(?:.+_(?:spec|test)|test_.+)\.rb$")
+SCALA_TEST_RE = re.compile(r"^.+?(?:Spec|Test|Suite)\.scala$")
+SWIFT_TEST_RE = re.compile(r"^.+?Tests?\.swift$")
 
 REGISTRY_IDENT_RE = re.compile(
     r"(?:registr(?:y|ies)|tools?|actions?|apps?|tables?|columns?|components?|routes?|endpoints?)",
@@ -80,6 +82,18 @@ REGISTRY_IDENT_RE = re.compile(
 # Only a numeric first argument is a delay. Cypress also accepts aliases and arrays.
 JS_CYPRESS_WAIT_RE = re.compile(r"\bcy\.wait\s*\(\s*[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?\s*[,)]")
 JS_FIXED_SLEEP_RE = re.compile(r"\b(?:waitForTimeout|wait_for_timeout)\s*\(|" + JS_CYPRESS_WAIT_RE.pattern)
+# Promise-wrapped and timers/promises fixed sleeps. Only a positive numeric
+# literal delay counts; setTimeout(r, 0) is a macrotask yield, not a sleep.
+JS_PROMISE_SLEEP_RE = re.compile(
+    r"\bnew\s+Promise\s*\([^;]{0,300}?\bsetTimeout\s*\(\s*[\w$]+\s*,\s*[1-9][\d_]*\s*[,)]",
+    re.S,
+)
+JS_TIMERS_PROMISES_IMPORT_RE = re.compile(
+    r"(?:from\s*['\"](?:node:)?timers/promises['\"]|require\s*\(\s*['\"](?:node:)?timers/promises['\"]\s*\))"
+)
+JS_FAKE_TIMERS_RE = re.compile(
+    r"\b(?:vi|jest|sinon)\.useFakeTimers\s*\(|\buseFakeTimers\s*\(|\bmock\.timers\.enable\s*\("
+)
 JS_BROWSER_LAUNCH_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 JS_VITEST_MOCK_RE = re.compile(
     r"\b(?:vi\.(?:mock|doMock|resetModules|stubEnv|stubGlobal)|jest\.mock)\s*\("
@@ -165,6 +179,14 @@ RUBY_ONLY_RE = re.compile(r"\b(?:fit|fdescribe|fcontext)\b|\bfocus:\s*true\b")
 # Kernel.sleep and bare sleep, with or without parentheses: not obj.sleep.
 RUBY_SLEEP_RE = re.compile(r"(?<![\w.])(?:Kernel\.)?sleep\s*\(|(?<![\w.])sleep\s+\d")
 
+# ScalaTest ignore(...) / "x" ignore { } / .ignore and MUnit @Ignore / .ignore tag.
+SCALA_SKIP_RE = re.compile(r"\bignore\s*\(|\bignore\s+in\b|\bignore\s*\{|\.ignore\b|@Ignore\b")
+SCALA_SLEEP_RE = re.compile(r"\bThread\.sleep\s*\(")
+
+# XCTest XCTSkip / XCTSkipUnless and Swift Testing @Test(.disabled(...)).
+SWIFT_SKIP_RE = re.compile(r"\bXCTSkip(?:Unless|If)?\s*\(|@Test\s*\([^)]*\.disabled\b")
+SWIFT_SLEEP_RE = re.compile(r"\b(?:Thread|Task)\.sleep\s*\(|(?<![\w.])usleep\s*\(")
+
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
     r"\b(?:time\.sleep|asyncio\.sleep|wait_for_timeout)\s*\("
@@ -191,7 +213,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir', 'ruby') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir', 'ruby', 'scala', 'swift') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -213,6 +235,10 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "php"
     if RUBY_TEST_RE.match(name):
         return "ruby"
+    if SCALA_TEST_RE.match(name):
+        return "scala"
+    if SWIFT_TEST_RE.match(name):
+        return "swift"
     if path.suffix == ".rs":
         try:
             rel_parts = path.relative_to(root).parts if root is not None else path.parts
@@ -411,6 +437,43 @@ def js_option_markers(code_line: str, pattern: re.Pattern[str]) -> int:
     """Options objects matching ``pattern`` after a test/it/describe/suite call on this line."""
     call = JS_TEST_CALL_RE.search(code_line)
     return len(pattern.findall(code_line, call.end())) if call else 0
+
+
+def js_promise_sleep_offsets(text: str) -> list[int]:
+    """Offsets of promise/timers-promises fixed sleeps in JS/TS test code.
+
+    Covers `new Promise(r => setTimeout(r, N))` and `timers/promises`
+    `setTimeout(N)` (direct, aliased, or namespaced), positive literal
+    delays only. Files that activate fake timers are exempt, and matches
+    inside comments or strings never count.
+    """
+    cleaned = _strip_c_style_comments(text)
+    if JS_FAKE_TIMERS_RE.search(cleaned):
+        return []
+    code = _strip_c_style_comments(text, blank_strings=True)
+    offsets = [m.start() for m in JS_PROMISE_SLEEP_RE.finditer(code)]
+
+    if JS_TIMERS_PROMISES_IMPORT_RE.search(cleaned):
+        names = {"setTimeout"}
+        for m in re.finditer(
+            r"\{([^}]*)\}\s*from\s*['\"](?:node:)?timers/promises['\"]", cleaned
+        ):
+            for part in m.group(1).split(","):
+                alias = re.match(r"\s*setTimeout\s+as\s+([\w$]+)\s*$", part)
+                if alias:
+                    names.add(alias.group(1))
+        for name in names:
+            for m in re.finditer(
+                rf"(?<![\w$.]){re.escape(name)}\s*\(\s*[1-9][\d_]*\s*[,)]", code
+            ):
+                # The Promise form already counted its setTimeout(r, N).
+                if not any(abs(m.start() - o) < 400 and o <= m.start() for o in offsets):
+                    offsets.append(m.start())
+        for m in re.finditer(
+            r"\b[\w$]+(?:\.promises)?\.setTimeout\s*\(\s*[1-9][\d_]*\s*[,)]", code
+        ):
+            offsets.append(m.start())
+    return sorted(offsets)
 
 
 def _attr_chain(node: ast.AST) -> list[str]:
@@ -929,6 +992,18 @@ def _audit_js_ts_file(
                 )
             )
 
+    for offset in js_promise_sleep_offsets(text):
+        findings.append(
+            Finding(
+                rule="fixed-sleep",
+                severity="high",
+                file=rel_path,
+                line=text.count("\n", 0, offset) + 1,
+                message="Fixed promise sleep (`new Promise` + `setTimeout` / `timers/promises` `setTimeout`) detected.",
+                fix="Poll a condition (`vi.waitFor` / `waitFor`), await the event itself, or use fake timers (`vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync(...)`).",
+            )
+        )
+
     return findings, uses_mocks
 
 
@@ -1220,11 +1295,59 @@ def _audit_ruby_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
-def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
+def _audit_scala_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True)
+    findings: list[Finding] = []
+    rules = (
+        (
+            SCALA_SLEEP_RE, "fixed-sleep", "high",
+            "Fixed `Thread.sleep(...)` call in a Scala test.",
+            "Use latches, eventually-blocks, or an injected clock instead of `Thread.sleep`.",
+        ),
+        (
+            SCALA_SKIP_RE, "skipped-test", "info",
+            "Ignored Scala test (`ignore(...)` / `ignore in` / `.ignore` / `@Ignore`).",
+            "Check why this test is ignored and restore coverage when possible.",
+        ),
+    )
+    for pattern, rule, severity, message, fix in rules:
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
+def _audit_swift_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True)
+    findings: list[Finding] = []
+    rules = (
+        (
+            SWIFT_SLEEP_RE, "fixed-sleep", "high",
+            "Fixed wait in a Swift test (`Thread.sleep` / `Task.sleep` / `usleep`).",
+            "Wait for a condition (expectations, confirmation) or inject a clock instead of sleeping.",
+        ),
+        (
+            SWIFT_SKIP_RE, "skipped-test", "info",
+            "Skipped Swift test (`XCTSkip` / `@Test(.disabled)`).",
+            "Check why this test is skipped and restore coverage when possible.",
+        ),
+    )
+    for pattern, rule, severity, message, fix in rules:
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
+def _collect_test_files(target: Path, include_files: set[str] | None = None) -> tuple[Path, list[tuple[Path, str]]]:
     if target.is_file():
         root = target.parent.resolve()
         stack = classify_test_file(target.resolve(), root)
-        if stack is None:
+        if stack is None or (include_files is not None and target.name not in include_files):
             return root, []
         return root, [(target.resolve(), stack)]
 
@@ -1235,6 +1358,8 @@ def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
         current = Path(dirpath)
         for fname in sorted(filenames):
             fpath = current / fname
+            if include_files is not None and fpath.relative_to(root).as_posix() not in include_files:
+                continue
             stack = classify_test_file(fpath, root)
             if stack is not None:
                 collected.append((fpath, stack))
@@ -1282,12 +1407,13 @@ def detect_vitest_browser_mode(root: Path) -> bool:
     return False
 
 
-def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[str, Any]:
+def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
+                include_files: set[str] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
-    root, test_files = _collect_test_files(target)
+    root, test_files = _collect_test_files(target, include_files)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0, "ruby": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0, "ruby": 0, "scala": 0, "swift": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -1324,6 +1450,10 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_elixir_file(rel, text))
         elif stack == "php":
             findings.extend(_audit_php_file(rel, text))
+        elif stack == "scala":
+            findings.extend(_audit_scala_file(rel, text))
+        elif stack == "swift":
+            findings.extend(_audit_swift_file(rel, text))
         elif stack == "ruby":
             findings.extend(_audit_ruby_file(rel, text))
 
@@ -1373,6 +1503,8 @@ def format_report(data: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Greenlight Test Suite Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
+    if "changed_since" in data:
+        lines.append(f"Changed since: {data['changed_since']}")
 
     total_files = data["files_scanned"]
     if total_files == 0:
@@ -1468,6 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if any high-severity findings are reported.",
     )
     greenlight_config.add_ignore_options(parser)
+    greenlight_config.add_changed_since_option(parser)
     args = parser.parse_args(argv)
     if args.list_rules:
         rows = [
@@ -1489,7 +1622,15 @@ def main(argv: list[str] | None = None) -> int:
     ignored = greenlight_config.ignore_rules(target, args)
     if ignored is None:
         return 2
-    data = audit_tests(target, ignore_rules=ignored)
+    try:
+        include_files = (greenlight_config.changed_files(target, args.changed_since)
+                         if args.changed_since is not None else None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    data = audit_tests(target, ignore_rules=ignored, include_files=include_files)
+    if args.changed_since is not None:
+        data["changed_since"] = args.changed_since
     if args.json:
         print(json.dumps(data, indent=2))
     else:

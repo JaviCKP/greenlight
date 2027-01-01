@@ -1415,6 +1415,277 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def _changed_repo(self, root, fixture):
+        def git(*args):
+            subprocess.run(["git", "-C", str(root), *args], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        git("init")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        for name, content in fixture.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "baseline")
+        return git
+
+    def _changed_invoke(self, module, root, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = module.main([str(root), *args])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_changed_since_scopes_all_clis_and_worktree(self):
+        workflow = "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
+        dirty_test = "import time\ndef test_app():\n    time.sleep(1)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = self._changed_repo(root, {
+                ".github/workflows/old.yml": workflow,
+                ".github/workflows/new.yml": workflow,
+                "test_old.py": dirty_test,
+                "test_stage.py": dirty_test,
+                "test_rename.py": dirty_test,
+                ".gitignore": "test_ignored.py\n",
+            })
+            for module in (audit_ci, audit_tests, greenlight):
+                code, raw, error = self._changed_invoke(module, root, "--changed-since", "HEAD", "--strict", "--json")
+                self.assertEqual(code, 0, error)
+                data = json.loads(raw)
+                self.assertEqual(data["changed_since"], "HEAD")
+                if module is greenlight:
+                    self.assertEqual(data["scorecard"]["score"], 100)
+                else:
+                    self.assertEqual(data["findings"], [])
+                self.assertEqual(self._changed_invoke(module, root, "--strict")[0], 1)
+            (root / ".github/workflows/new.yml").write_text(workflow + "# edited\n", encoding="utf-8")
+            git("add", ".github/workflows/new.yml")
+            git("commit", "-m", "branch")
+            (root / "test_stage.py").write_text(dirty_test + "# staged\n", encoding="utf-8")
+            git("add", "test_stage.py")
+            git("mv", "test_rename.py", "test_new name.py")
+            (root / "test_untracked.py").write_text(dirty_test, encoding="utf-8")
+            (root / "test_ignored.py").write_text(dirty_test, encoding="utf-8")
+            for module in (audit_ci, audit_tests, greenlight):
+                code, raw, error = self._changed_invoke(module, root, "--changed-since", "HEAD~1", "--strict", "--json")
+                self.assertEqual(code, 1, error)
+                data = json.loads(raw)
+                if module is greenlight:
+                    self.assertLess(data["scorecard"]["score"], 100)
+                    self.assertEqual(data["ci"]["workflows_scanned"], [".github/workflows/new.yml"])
+                    test_data = data["tests"]
+                elif module is audit_ci:
+                    self.assertEqual(data["workflows_scanned"], [".github/workflows/new.yml"])
+                    continue
+                else:
+                    test_data = data
+                self.assertEqual({f["file"] for f in test_data["findings"]},
+                                 {"test_new name.py", "test_stage.py", "test_untracked.py"})
+                self.assertEqual(test_data["files_scanned"], 3)
+            self.assertIn("Changed since: HEAD~1", self._changed_invoke(greenlight, root, "--changed-since", "HEAD~1")[1])
+            self.assertIn(r"Changed since: HEAD\~1", self._changed_invoke(greenlight, root, "--changed-since", "HEAD~1", "--format", "markdown")[1])
+            self.assertEqual(self._changed_invoke(greenlight, root, "--changed-since", "HEAD~1", "--min-score", "100")[0], 1)
+
+    def test_changed_since_reaudits_indirect_workflows_and_gitlab(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = self._changed_repo(root, {
+                ".github/workflows/caller.yml":
+                    "name: Caller\non: push\njobs:\n  test:\n    uses: ./.github/workflows/reusable.yml\n",
+                ".github/workflows/reusable.yml":
+                    "name: Reusable\non:\n  push:\n  workflow_call:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/outer\n      - run: cargo test\n",
+                ".github/workflows/unrelated.yml":
+                    "name: Other\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
+                ".github/actions/outer/action.yml":
+                    "name: Outer\nruns:\n  using: composite\n  steps:\n    - uses: ./.github/actions/inner\n",
+                ".github/actions/inner/action.yml":
+                    "name: Inner\nruns:\n  using: composite\n  steps:\n    - uses: Swatinem/rust-cache@v2\n",
+                ".gitlab-ci.yml":
+                    "include:\n  - local: ci/common.yml\nunit:\n  extends: .base\n  script:\n    - pytest\n",
+                "ci/common.yml": "include:\n  - local: ci/base.yml\n",
+                "ci/base.yml": ".base:\n  interruptible: true\n  timeout: 15m\n",
+            })
+            (root / ".github/actions/inner/action.yml").write_text(
+                "name: Inner\nruns:\n  using: composite\n  steps:\n    - run: echo hi\n", encoding="utf-8")
+            (root / "ci/base.yml").write_text(".base:\n  interruptible: false\n", encoding="utf-8")
+            code, raw, error = self._changed_invoke(greenlight, root, "--changed-since", "HEAD", "--strict", "--json")
+            self.assertEqual(code, 1, error)
+            ci = json.loads(raw)["ci"]
+            self.assertEqual(set(ci["workflows_scanned"]), {
+                ".github/workflows/caller.yml", ".github/workflows/reusable.yml",
+                ".gitlab-ci.yml", "ci/common.yml", "ci/base.yml",
+            })
+            self.assertIn((".github/workflows/reusable.yml", "missing-rust-cache"),
+                          {(f["file"], f["rule"]) for f in ci["findings"]})
+            self.assertIn((".gitlab-ci.yml", "gitlab-missing-timeout"),
+                          {(f["file"], f["rule"]) for f in ci["findings"]})
+            self.assertNotIn(".github/workflows/unrelated.yml", {f["file"] for f in ci["findings"]})
+            git("checkout", "--", "ci/base.yml", ".github/actions/inner/action.yml")
+            (root / "ci/base.yml").unlink()
+            (root / ".github/actions/inner/action.yml").unlink()
+            ci = json.loads(self._changed_invoke(audit_ci, root, "--changed-since", "HEAD", "--json")[1])
+            self.assertIn(".gitlab-ci.yml", ci["workflows_scanned"])
+            self.assertIn(".github/workflows/caller.yml", ci["workflows_scanned"])
+
+    def test_changed_since_preserves_global_context_and_ignores_unrelated_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = (
+                "name: CI\non: push\njobs:\n  rust:\n    runs-on: ubuntu-latest\n"
+                "    timeout-minutes: 5\n    steps:\n      - uses: ./.github/actions/cache\n      - run: cargo test\n"
+            )
+            self._changed_repo(root, {
+                ".github/workflows/ci.yml": workflow,
+                ".github/actions/cache/action.yml":
+                    "name: Cache\nruns:\n  using: composite\n  steps:\n    - uses: Swatinem/rust-cache@v2\n",
+                ".gitlab-ci.yml": "unit:\n  script:\n    - pytest\n",
+                "package.json": '{"devDependencies":{"@vitest/browser":"1"}}',
+                "demo.test.js": "test('checks value', () => expect(1).toBe(1));\n",
+                "README.md": "fixture",
+            })
+            (root / "README.md").write_text("unrelated", encoding="utf-8")
+            ci = json.loads(self._changed_invoke(audit_ci, root, "--changed-since", "HEAD", "--json")[1])
+            self.assertEqual(ci["workflows_scanned"], [])
+            self.assertEqual(ci["findings"], [])
+            (root / ".github/workflows/ci.yml").write_text(workflow + "# changed\n", encoding="utf-8")
+            (root / "demo.test.js").write_text("test('checks value', () => expect(2).toBe(2));\n", encoding="utf-8")
+            code, raw, error = self._changed_invoke(greenlight, root, "--changed-since", "HEAD", "--json")
+            self.assertEqual(code, 0, error)
+            data = json.loads(raw)
+            self.assertEqual(data["ci"]["workflows_scanned"], [".github/workflows/ci.yml"])
+            self.assertNotIn("missing-rust-cache", {f["rule"] for f in data["ci"]["findings"]})
+            self.assertTrue(data["tests"]["vitest_browser_mode"])
+            self.assertEqual(data["tests"]["files_scanned"], 1)
+
+    def test_changed_since_keeps_staged_and_unstaged_paths_when_changes_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dirty = "import time\ndef test_app():\n    time.sleep(1)\n"
+            git = self._changed_repo(root, {
+                "test_cancelled.py": dirty,
+                "test_untouched.py": dirty,
+            })
+            path = root / "test_cancelled.py"
+            path.write_text("def test_app():\n    assert 1 == 1\n", encoding="utf-8")
+            git("add", "test_cancelled.py")
+            path.write_text(dirty, encoding="utf-8")
+            # Worktree matches HEAD exactly, but the index does not.
+            for module in (audit_tests, greenlight):
+                code, raw, error = self._changed_invoke(module, root, "--changed-since", "HEAD", "--strict", "--json")
+                self.assertEqual(code, 1, error)
+                data = json.loads(raw)
+                if module is greenlight:
+                    data = data["tests"]
+                self.assertEqual({f["file"] for f in data["findings"]}, {"test_cancelled.py"})
+                self.assertEqual(data["files_scanned"], 1)
+            git("commit", "-m", "clean test")
+            git("add", "test_cancelled.py")
+            code, raw, error = self._changed_invoke(audit_tests, root, "--changed-since", "HEAD~1", "--strict", "--json")
+            self.assertEqual(code, 1, error)
+            self.assertEqual({f["file"] for f in json.loads(raw)["findings"]}, {"test_cancelled.py"})
+
+    def test_changed_since_rejects_unresolved_git_index_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = self._changed_repo(root, {"test_conflict.py": "# baseline\n"})
+            git("checkout", "-b", "left")
+            path = root / "test_conflict.py"
+            path.write_text("# left\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "left")
+            git("checkout", "-b", "right", "HEAD~1")
+            path.write_text("# right\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "right")
+            result = subprocess.run(["git", "-C", str(root), "merge", "left"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            self.assertEqual(result.returncode, 1)
+            for module in (audit_ci, audit_tests, greenlight):
+                code, stdout, stderr = self._changed_invoke(module, root, "--changed-since", "HEAD")
+                self.assertEqual(code, 2)
+                self.assertEqual(stdout, "")
+                self.assertIn("unresolved merge conflicts", stderr)
+
+    def test_changed_since_tracks_gitlab_symlink_alias_and_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fixture = {
+                ".gitlab-ci.yml": (
+                    "include:\n  - local: ci/current.yml\n  - local: ci/active/*.yml\n"
+                    "unit:\n  extends: .base\n  script:\n    - pytest\n"
+                ),
+                "ci/clean.yml": ".base:\n  interruptible: true\n  timeout: 15m\n",
+                "ci/dirty.yml": ".base:\n  interruptible: false\n",
+                "ci/clean_dir/setup.yml": ".other:\n  timeout: 15m\n",
+                "ci/dirty_dir/setup.yml": ".other:\n  timeout: 10m\n",
+                "test_untouched.py": "import time\ndef test_app():\n    time.sleep(1)\n",
+            }
+            git = self._changed_repo(root, fixture)
+            alias = root / "ci/current.yml"
+            directory = root / "ci/active"
+            # Exercise actual retargeted symlinks when available. Some Windows
+            # hosts do not grant symlink creation: emulate resolve in that case.
+            try:
+                alias.symlink_to("clean.yml")
+                directory.symlink_to("clean_dir", target_is_directory=True)
+                real_links = True
+            except OSError:
+                if alias.is_symlink():
+                    alias.unlink()
+                alias.write_text("clean.yml", encoding="utf-8")
+                directory.mkdir()
+                (directory / "setup.yml").write_text(fixture["ci/clean_dir/setup.yml"], encoding="utf-8")
+                real_links = False
+            git("add", ".")
+            git("commit", "-m", "clean aliases")
+            real_resolve = Path.resolve
+            if real_links:
+                alias.unlink()
+                directory.unlink()
+                alias.symlink_to("dirty.yml")
+                directory.symlink_to("dirty_dir", target_is_directory=True)
+            else:
+                alias.write_text("dirty.yml", encoding="utf-8")
+                (directory / "setup.yml").write_text(fixture["ci/dirty_dir/setup.yml"], encoding="utf-8")
+
+            def resolve(path, *args, **kwargs):
+                if not real_links:
+                    if path == alias:
+                        return root / "ci/dirty.yml"
+                    if path == directory / "setup.yml":
+                        return root / "ci/dirty_dir/setup.yml"
+                return real_resolve(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "resolve", resolve):
+                for change in ("ci/current.yml", "ci/active"):
+                    data = audit_ci.audit_repo(root, include_files={change})
+                    self.assertIn(".gitlab-ci.yml", data["workflows_scanned"])
+                    rules = {f["rule"] for f in data["findings"]}
+                    self.assertIn("gitlab-missing-interruptible", rules)
+                    self.assertIn("gitlab-missing-timeout", rules)
+                self.assertEqual(audit_ci.audit_repo(root, include_files={"test_untouched.py"})["workflows_scanned"], [])
+                code, raw, error = self._changed_invoke(audit_ci, root, "--changed-since", "HEAD", "--strict", "--json")
+                self.assertEqual(code, 1, error)
+                self.assertIn(".gitlab-ci.yml", json.loads(raw)["workflows_scanned"])
+
+    def test_changed_since_errors_do_not_fall_back_to_full_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nongit = root / "nongit"
+            nongit.mkdir()
+            repo = root / "repo"
+            repo.mkdir()
+            self._changed_repo(repo, {"README.md": "fixture"})
+            for module in (audit_ci, audit_tests, greenlight):
+                for target, ref in ((nongit, "HEAD"), (repo, "nonexistent-ref"), (repo, "--help")):
+                    with self.subTest(module=module.__name__, ref=ref):
+                        code, stdout, stderr = self._changed_invoke(module, target, f"--changed-since={ref}")
+                        self.assertEqual(code, 2)
+                        self.assertEqual(stdout, "")
+                        self.assertIn("error:", stderr)
+                        self.assertNotIn("Traceback", stderr)
+
     def test_summary_is_compact_and_preserves_strict_and_structured_output(self) -> None:
         with mock.patch.object(greenlight.time, "perf_counter", return_value=0.0):
             with tempfile.TemporaryDirectory() as tmp:
@@ -6082,6 +6353,176 @@ class RubyTestFiles(unittest.TestCase):
             [(8, "skipped-test")],
         )
 
+class ScalaTestFiles(unittest.TestCase):
+    CODE = (
+        "class CartSpec extends AnyFlatSpec {\n"
+        "  \"Cart\" should \"total\" in {\n"
+        "    Thread.sleep(100)\n"
+        "    total shouldBe 3\n"
+        "    ok shouldBe true\n"
+        "  }\n"
+        "  it should \"later\" ignore {\n"
+        "  }\n"
+        "  ignore(\"pending\") {\n"
+        "  }\n"
+        "}\n"
+        "class CartSuite extends munit.FunSuite {\n"
+        "  test(\"total\") {\n"
+        "    assertEquals(total, 3)\n"
+        "    assert(ok)\n"
+        "  }\n"
+        "  test(\"skip\".ignore) {\n"
+        "  }\n"
+        "}\n"
+    )
+    EXAMPLES = (
+        "// Thread.sleep(9); ignore(\"no\")\n"
+        "/* Thread.sleep(9) */\n"
+        "val s = \"Thread.sleep(9); ignore\"\n"
+        "val t = \"x\"; ignore(\"real\")\n"
+    )
+
+    def test_audit_scala_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CartSpec.scala").write_text(self.CODE, encoding="utf-8")
+            (root / "Cart.scala").write_text("Thread.sleep(1)", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["scala"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [
+                (3, "fixed-sleep"),
+                (7, "skipped-test"), (9, "skipped-test"), (17, "skipped-test"),
+            ],
+        )
+
+    def test_integrity_counts_definitions_assertions_and_skips(self) -> None:
+        for pattern in ("**/*Spec.scala", "**/*Test.scala", "**/*Suite.scala"):
+            self.assertIn(pattern, greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("CartSpec.scala")), "scala")
+        self.assertEqual(guardrail_hook.classify_file("CartSuite.scala"), "test")
+        kind, metrics = verify_integrity.measure_text("CartSpec.scala", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (5, 6, 3, 3, 0))
+        self.assertIsNone(verify_integrity.measure_text("Cart.scala", self.CODE))
+
+    def test_hook_flags_ignores_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "CartSpec.scala", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            'ignore("pending") {', 'it should "later" ignore {',
+            'test("skip".ignore) {', "Thread.sleep(100)",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", 'test("total") {\n}'))
+        self.assertIn(
+            "weakened assertions",
+            edit("assert(ok)", "assertEquals(total, 3)"),
+        )
+
+    def test_ignore_comments_and_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CartSpec.scala"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(Path(tmp))
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(4, "skipped-test")],
+        )
+
+
+class SwiftTestFiles(unittest.TestCase):
+    CODE = (
+        "final class CartTests: XCTestCase {\n"
+        "  func testTotal() {\n"
+        "    Thread.sleep(forTimeInterval: 1)\n"
+        "    XCTAssertEqual(total, 3)\n"
+        "    XCTAssertTrue(ok)\n"
+        "  }\n"
+        "  func testSkip() throws {\n"
+        "    throw XCTSkip(\"flaky\")\n"
+        "  }\n"
+        "}\n"
+        "struct CartTesting {\n"
+        "  @Test func totals() {\n"
+        "    #expect(total == 3)\n"
+        "    #expect(ok)\n"
+        "  }\n"
+        "  @Test(.disabled(\"later\")) func later() {}\n"
+        "}\n"
+    )
+    EXAMPLES = (
+        "// Thread.sleep(9); XCTSkip(\"no\")\n"
+        "/* Task.sleep(9) */\n"
+        "let s = \"usleep(9); XCTSkip\"\n"
+        "let t = \"x\"; XCTSkip(\"real\")\n"
+    )
+
+    def test_audit_swift_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CartTests.swift").write_text(self.CODE, encoding="utf-8")
+            (root / "Cart.swift").write_text("Thread.sleep(1)", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["swift"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(3, "fixed-sleep"), (8, "skipped-test"), (16, "skipped-test")],
+        )
+
+    def test_integrity_counts_definitions_assertions_and_skips(self) -> None:
+        for pattern in ("**/*Test.swift", "**/*Tests.swift"):
+            self.assertIn(pattern, greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("CartTests.swift")), "swift")
+        self.assertEqual(guardrail_hook.classify_file("CartTest.swift"), "test")
+        kind, metrics = verify_integrity.measure_text("CartTests.swift", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (4, 4, 2, 2, 0))
+        self.assertIsNone(verify_integrity.measure_text("Cart.swift", self.CODE))
+
+    def test_hook_flags_skips_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "CartTests.swift", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            'throw XCTSkip("flaky")', '@Test(.disabled("later")) func later() {}',
+            "Thread.sleep(forTimeInterval: 1)", "try await Task.sleep(nanoseconds: 1)",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", "func testTotal() {\n}"))
+        self.assertIn(
+            "weakened assertions",
+            edit("XCTAssertTrue(ok)", "XCTAssertEqual(total, 3)"),
+        )
+
+    def test_ignore_comments_and_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CartTests.swift"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(Path(tmp))
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(4, "skipped-test")],
+        )
+
 class JsFocusSkipFalsePositiveTests(unittest.TestCase):
     """`fit(` and `{ only|skip|todo }` only count where they focus or skip a test.
 
@@ -6171,6 +6612,34 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertIn("cy.wait(", self._hook_context(path, line))
         self.assertEqual(self._hook_context(path, "\n".join(clean)), "")
+
+    def test_promise_and_timers_promises_sleeps(self) -> None:
+        path = "web/cart.test.ts"
+        sleeps = (
+            "await new Promise((resolve) => setTimeout(resolve, 1000));",
+            "await new Promise(r => setTimeout(r, 500));",
+            "import { setTimeout as sleep } from 'node:timers/promises';\nawait sleep(500);",
+            "import { setTimeout } from 'timers/promises';\nawait setTimeout(250);",
+            "const tp = require('node:timers/promises');\nawait tp.setTimeout(500);",
+        )
+        clean = (
+            "await new Promise(r => setTimeout(r, 0));",
+            "vi.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
+            "jest.useFakeTimers();\nawait new Promise(r => setTimeout(r, 500));",
+            "// await new Promise(r => setTimeout(r, 500));",
+            "const s = 'new Promise(r => setTimeout(r, 500))';",
+            "setTimeout(() => done(), 100);",
+        )
+        for text in sleeps:
+            with self.subTest(text=text):
+                findings, _ = audit_tests._audit_js_ts_file(path, text)
+                self.assertEqual([f.rule for f in findings], ["fixed-sleep"])
+                self.assertIn("promise setTimeout sleep", self._hook_context(path, text))
+        for text in clean:
+            with self.subTest(text=text):
+                findings, _ = audit_tests._audit_js_ts_file(path, text)
+                self.assertEqual(findings, [])
+                self.assertEqual(self._hook_context(path, text), "")
 
     def test_playwright_and_jest_skip_calls_ignore_comments_and_strings(self) -> None:
         calls = ("test.fixme", "test.fail", "xit", "xtest", "xdescribe")
