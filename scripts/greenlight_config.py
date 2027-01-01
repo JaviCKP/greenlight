@@ -1,7 +1,9 @@
 """Repository defaults shared by the three audit commands."""
 
 import argparse
+import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -13,21 +15,26 @@ def add_ignore_options(parser: argparse.ArgumentParser) -> None:
         metavar="RULE",
         help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
     )
-    parser.add_argument("--no-config", action="store_true", help="Skip repository ignore rules.")
+    parser.add_argument("--no-config", action="store_true", help="Skip repository defaults.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--write-baseline", type=Path, metavar="PATH",
+                       help="Save current findings as an audit baseline and exit.")
+    group.add_argument("--audit-baseline", type=Path, metavar="PATH",
+                       help="Report only findings beyond the audit baseline.")
 
 
-def _repository_rules(root: Path) -> set[str]:
+def _repository_rules(root: Path) -> tuple[set[str], str | None]:
     path = root / ".greenlight.toml"
     if not path.is_file():
         path = root / "pyproject.toml"
     if not path.is_file():
-        return set()
+        return set(), None
     if path.is_symlink():
         raise ValueError(f"refusing to read symlink {path}")
 
     if sys.version_info < (3, 11):
         if path.name == "pyproject.toml" and "[tool.greenlight]" not in path.read_text(encoding="utf-8"):
-            return set()
+            return set(), None
         raise ValueError(f"{path}: repository config requires Python 3.11+ or --no-config")
 
     import tomllib
@@ -45,18 +52,102 @@ def _repository_rules(root: Path) -> set[str]:
     rules = config.get("ignore_rules", [])
     if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
         raise ValueError(f"{path}: ignore_rules must be a list of strings")
-    return {rule.strip() for rule in rules if rule.strip()}
+    return {rule.strip() for rule in rules if rule.strip()}, config.get("baseline")
 
 
-def ignore_rules(root: Path, args: argparse.Namespace) -> set[str] | None:
+Baseline = Counter[tuple[str, str, str, str]]
+
+
+def _configured_path(root: Path, value: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("baseline must be a non-empty relative path")
+    path = Path(value)
+    if path.anchor or ".." in path.parts:
+        raise ValueError(f"baseline must stay inside the repository: {path}")
+    for part in path.parts:
+        root = root / part
+        if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+            raise ValueError(f"refusing to read symlink {root}")
+    if not root.is_file():
+        raise ValueError(f"baseline file not found: {root}")
+    return root
+
+
+def _load_baseline(path: Path) -> Baseline:
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(rows, list):
+            raise ValueError("expected a list")
+        counts = Counter()
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 5:
+                raise ValueError("expected [section, rule, file, job, count]")
+            section, rule, file, job, count = row
+            if (section not in ("ci", "tests") or not all(isinstance(s, str) for s in row[:4])
+                    or not rule or not file or (section == "tests" and job)
+                    or type(count) is not int or count <= 0):
+                raise ValueError("invalid baseline entry")
+            key = (section, rule, file, job)
+            if key in counts:
+                raise ValueError("duplicate baseline entry")
+            counts[key] = count
+        return counts
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def audit_options(root: Path, args: argparse.Namespace) -> tuple[set[str], Baseline | None] | None:
     rules = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
-    if not args.no_config:
-        try:
-            rules.update(_repository_rules(root if root.is_dir() else root.parent))
-        except (OSError, ValueError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return None
-    return rules
+    root = root if root.is_dir() else root.parent
+    path = args.audit_baseline
+    try:
+        if not args.no_config:
+            defaults, baseline = _repository_rules(root)
+            rules.update(defaults)
+            if path is None and args.write_baseline is None and baseline is not None:
+                path = _configured_path(root, baseline)
+        return rules, _load_baseline(path) if path is not None else None
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
+def write_baseline(path: Path, **sections: dict) -> int:
+    counts = Counter(
+        (section, f["rule"], f["file"], f.get("job", ""))
+        for section, data in sections.items() for f in data["findings"]
+    )
+    rows = [[*key, count] for key, count in sorted(counts.items())]
+    try:
+        path.write_text(json.dumps(rows) + "\n", encoding="utf-8", newline="\n")
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def apply_baseline(section: str, findings: list, baseline: Baseline | None,
+                   include_files: set[str] | None, ignore_rules: set[str] | None) -> dict[str, int]:
+    if baseline is None:
+        return {}
+    remaining = Counter({key: count for key, count in baseline.items()
+                         if key[0] == section and (include_files is None or key[2] in include_files)
+                         and not (ignore_rules and key[1] in ignore_rules)})
+    new = []
+    for finding in findings:
+        key = (section, finding.rule, finding.file, getattr(finding, "job", ""))
+        if remaining[key]:
+            remaining[key] -= 1
+        else:
+            new.append(finding)
+    suppressed = len(findings) - len(new)
+    findings[:] = new
+    return {"suppressed_findings": suppressed, "stale_baseline_entries": sum(remaining.values())}
+
+
+def baseline_summary(data: dict) -> str:
+    return (f"Suppressed findings: {data['suppressed_findings']} · "
+            f"Stale baseline entries: {data['stale_baseline_entries']}")
 
 
 def add_changed_since_option(parser: argparse.ArgumentParser) -> None:

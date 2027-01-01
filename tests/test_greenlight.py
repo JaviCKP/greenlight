@@ -1415,6 +1415,91 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_audit_baseline_repository_defaults(self):
+        if sys.version_info < (3, 11):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+            invoke = self._changed_invoke
+            path = root / "legacy.json"
+            config = root / ".greenlight.toml"
+            config.write_text('baseline = "legacy.json"\n', encoding="utf-8")
+            self.assertEqual(invoke(audit_tests, root, "--write-baseline", str(path))[0], 0)
+            for module in (greenlight, audit_tests):
+                self.assertEqual(invoke(module, root, "--strict")[0], 0)
+                self.assertEqual(invoke(module, root, "--strict", "--no-config")[0], 1)
+            config.write_text('baseline = "../outside.json"\n', encoding="utf-8")
+            self.assertIn("inside the repository", invoke(greenlight, root)[2])
+            self.assertEqual(invoke(greenlight, root, "--audit-baseline", str(path))[0], 0)
+            config.unlink()
+            (root / "pyproject.toml").write_text(
+                '[tool.greenlight]\nbaseline = "legacy.json"\n', encoding="utf-8"
+            )
+            self.assertEqual(invoke(greenlight, root, "--strict")[0], 0)
+            try:
+                (root / "link").symlink_to(root, target_is_directory=True)
+            except OSError:
+                return
+            config.write_text('baseline = "link/legacy.json"\n', encoding="utf-8")
+            self.assertIn("symlink", invoke(greenlight, root)[2])
+
+    def test_audit_baseline_tracks_occurrences_across_line_shifts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test = root / "test_app.py"
+            sleep = "    time.sleep(1)\n"
+            body = "import time\ndef test_app():\n" + sleep
+            test.write_text(body, encoding="utf-8")
+            workflow = root / ".github/workflows/check.yml"
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text("name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                                "    steps:\n      - run: pytest\n", encoding="utf-8")
+            path = root / "baseline.json"
+            write = ("--write-baseline", str(path), "--strict")
+            read = ("--audit-baseline", str(path), "--strict")
+            invoke = self._changed_invoke
+            self.assertEqual(invoke(greenlight, root, *write)[0], 0)
+            original = path.read_bytes()
+            test.write_text("\n\n" + body, encoding="utf-8")
+            self.assertEqual(invoke(greenlight, root, *write)[0], 0)
+            self.assertEqual(path.read_bytes(), original)
+            for module in (audit_ci, audit_tests, greenlight):
+                code, raw, err = invoke(module, root, *read, "--json")
+                self.assertEqual(code, 0, err)
+                self.assertGreater(json.loads(raw)["suppressed_findings"], 0)
+                self.assertEqual(json.loads(raw)["stale_baseline_entries"], 0)
+            self.assertEqual(json.loads(raw)["scorecard"]["score"], 100)
+            for fmt in ("text", "markdown"):
+                self.assertIn("Suppressed", invoke(greenlight, root, *read, "--format", fmt)[1])
+            self.assertEqual(invoke(greenlight, root, *read, "--format", "github")[1].strip(), "")
+            sarif = invoke(greenlight, root, *read, "--format", "sarif")[1]
+            self.assertEqual(json.loads(sarif)["runs"][0]["results"], [])
+
+            test.write_text(body + sleep, encoding="utf-8")
+            for gate in ((), ("--fail-on", "high"), ("--min-score", "100")):
+                code, raw, err = invoke(greenlight, root, *read, *gate, "--json")
+                self.assertEqual(code, 1, err)
+                self.assertEqual(json.loads(raw)["tests"]["finding_count"], 1)
+            test.unlink()
+            code, raw, err = invoke(greenlight, root, *read, "--json")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(raw)["stale_baseline_entries"], 1)
+
+    def test_audit_baseline_rejects_missing_or_invalid_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "bad.json"
+            for content in (None, "{", "{}", '[["tests", "fixed-sleep", "x.py", "", -1]]'):
+                if content is not None:
+                    path.write_text(content, encoding="utf-8")
+                for module in (greenlight, audit_ci, audit_tests):
+                    code, _, err = self._changed_invoke(module, root, "--audit-baseline", str(path))
+                    self.assertEqual(code, 2)
+                    self.assertIn(str(path), err)
+
     def _changed_repo(self, root, fixture):
         def git(*args):
             subprocess.run(["git", "-C", str(root), *args], check=True,
