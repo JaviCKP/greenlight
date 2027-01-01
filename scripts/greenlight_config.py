@@ -7,6 +7,35 @@ from collections import Counter
 from pathlib import Path
 
 
+def get_version() -> str:
+    """Return the package version from scripts/__init__.py."""
+    if __package__:
+        from . import __version__
+
+        return __version__
+    import ast
+
+    init_path = Path(__file__).resolve().with_name("__init__.py")
+    tree = ast.parse(init_path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "__version__"
+            for target in node.targets
+        ):
+            return str(ast.literal_eval(node.value))
+    raise RuntimeError(f"__version__ not found in {init_path}")
+
+
+def add_version_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_version()}",
+        help="Show the Greenlight version and exit.",
+    )
+
+
 def add_ignore_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ignore-rule",

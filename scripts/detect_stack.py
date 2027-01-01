@@ -8,6 +8,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+
+if __package__:
+    from . import greenlight_config
+else:
+    import greenlight_config
 import json
 import os
 import re
@@ -699,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Detect stacks, DBs, runners, CI workflows, and profiling/affected commands for a repo."
     )
+    greenlight_config.add_version_option(parser)
     parser.add_argument(
         "path",
         nargs="?",

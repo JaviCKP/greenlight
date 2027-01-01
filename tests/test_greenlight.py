@@ -1547,6 +1547,29 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_version_flag_all_entrypoints(self) -> None:
+        from greenlight_config import get_version
+
+        entrypoints = [
+            "audit_ci.py",
+            "audit_tests.py",
+            "ci_history.py",
+            "detect_stack.py",
+            "greenlight.py",
+            "verify_integrity.py",
+        ]
+        for script in entrypoints:
+            for flag in ("-V", "--version"):
+                with self.subTest(script=script, flag=flag):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPTS_DIR / script), flag],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(get_version(), result.stdout)
+
     def test_audit_baseline_repository_defaults(self):
         if sys.version_info < (3, 11):
             return

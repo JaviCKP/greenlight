@@ -23,6 +23,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+
+if __package__:
+    from . import greenlight_config
+else:
+    import greenlight_config
 import io
 import json
 import math
@@ -1360,6 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Measure real GitHub Actions CI telemetry, critical path, shard skew, flakiness, and generate JUnit durations.json."
     )
+    greenlight_config.add_version_option(parser)
     parser.add_argument(
         "path",
         nargs="?",
