@@ -381,6 +381,27 @@ class DetectStackTests(unittest.TestCase):
             )
             self.assertIn("uv run pytest", data["baseline_commands"]["python"]["baseline"])
 
+    def test_uv_tables_select_uv_commands_without_a_lockfile(self) -> None:
+        for header in ("[tool.uv]", "[tool.uv.sources]", "[ tool . uv . workspace ]", "[[tool.uv.index]]"):
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pyproject.toml").write_text(header + "\n", encoding="utf-8")
+                data = detect_stack.detect_repo(root)
+                self.assertIn("uv", data["runners"])
+                self.assertTrue(data["baseline_commands"]["python"]["baseline"].startswith("uv run pytest "))
+
+    def test_uv_table_lookalikes_leave_plain_pytest_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                '# [tool.uv]\n[tool.uvx]\nexample = "[tool.uv.sources]"\n', encoding="utf-8"
+            )
+            data = detect_stack.detect_repo(root)
+            self.assertNotIn("uv", data["runners"])
+            self.assertTrue(data["baseline_commands"]["python"]["baseline"].startswith("pytest "))
+            (root / "requirements-dev.txt").write_text("uv>=0.5\n", encoding="utf-8")
+            self.assertIn("uv", detect_stack.detect_repo(root)["runners"])
+
     def test_typescript_vitest_oxlint_tsgo_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
