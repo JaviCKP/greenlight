@@ -1026,6 +1026,16 @@ def _testcase_to_nodeid(classname: str, name: str) -> str:
     if "/" in cls or cls.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
         return f"{cls}::{tname}" if tname else cls
     parts = cls.split(".")
+    # Pytest's default JUnit format omits file and joins nested classes with dots.
+    # Only infer a class chain after a conventional pytest module name.
+    for i in range(len(parts) - 1, -1, -1):
+        part = parts[i]
+        if part.startswith("test_") or part.endswith("_test"):
+            if len(parts) - i > 2:
+                return "::".join(["/".join(parts[:i + 1]) + ".py", *parts[i + 1:], tname])
+            break
+        if not part.startswith("Test") or not part.isidentifier():
+            break
     if parts and parts[-1][:1].isupper() and len(parts) >= 2:
         mod_path = "/".join(parts[:-1]) + ".py"
         return f"{mod_path}::{parts[-1]}::{tname}"
