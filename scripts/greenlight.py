@@ -798,6 +798,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run Greenlight's unified stack, CI, test-suite, and optional live CI history audit in one command."
     )
+    greenlight_config.add_version_option(parser)
     parser.add_argument(
         "path",
         nargs="?",

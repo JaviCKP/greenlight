@@ -3507,6 +3507,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit GitHub Actions, GitLab CI, Bitbucket Pipelines, CircleCI, and Dockerfiles for high-signal CI bottlenecks."
     )
+    greenlight_config.add_version_option(parser)
     parser.add_argument(
         "path",
         nargs="?",

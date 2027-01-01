@@ -27,6 +27,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+
+if __package__:
+    from . import greenlight_config
+else:
+    import greenlight_config
 import ast
 import hashlib
 import json
@@ -948,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Snapshot and verify test/assertion/skip/tolerance/exclusion/CI-mask/runner-collection integrity (Greenlight Rule #2)."
     )
+    greenlight_config.add_version_option(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_snap = sub.add_parser("snapshot", help="Capture a baseline integrity snapshot before optimizing.")
