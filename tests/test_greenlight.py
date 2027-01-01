@@ -527,6 +527,92 @@ class DetectStackTests(unittest.TestCase):
 
 
 class AuditCiTests(unittest.TestCase):
+    def test_upload_artifact_missing_retention(self) -> None:
+        rule = "upload-artifact-missing-retention"
+        workflow = """\
+on: [push, pull_request]
+jobs:
+  uploads:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
+        with:
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with: { name: dist, path: dist/, retention-days: 1 }
+      - uses: actions/upload-artifact@v7
+        with:
+          retention-days: ""
+      - uses: example/actions-upload-artifact@v1
+  composite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/upload
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v7
+"""
+        ordinary_jobs = ("check", "upload", "merge", "dist")
+        for job in ordinary_jobs:
+            workflow += (
+                f"  {job}:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - uses: actions/upload-artifact@v7\n"
+            )
+        triggers = {
+            "case-one": "on: release",
+            "case-two": "on:\n  push:\n    tags: ['v*']",
+            "case-three": "on:\n  schedule:\n    - cron: '0 0 * * *'",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(workflow, encoding="utf-8")
+            action = root / ".github" / "actions" / "upload"
+            action.mkdir(parents=True)
+            (action / "action.yml").write_text(
+                "name: Upload\nruns:\n  using: composite\n  steps:\n"
+                "    - uses: actions/upload-artifact@v7\n"
+                "    - uses: actions/upload-artifact@v7\n"
+                "      with: { retention-days: 1 }\n", encoding="utf-8",
+            )
+            for name, trigger in triggers.items():
+                (workflows / f"{name}.yml").write_text(
+                    trigger + "\njobs:\n  verify:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n      - uses: actions/upload-artifact@v7\n",
+                    encoding="utf-8",
+                )
+            findings = [f for f in audit_ci.audit_repo(root)["findings"] if f["rule"] == rule]
+            lines = workflow.splitlines()
+            direct_lines = [
+                lines.index("      - uses: actions/upload-artifact@v7") + 1,
+                lines.index('          retention-days: ""') - 1,
+            ]
+            self.assertEqual(
+                sorted((f["file"], f["job"], f["line"], f["severity"]) for f in findings),
+                sorted([
+                    (".github/workflows/ci.yml", "uploads", line, "low")
+                    for line in direct_lines
+                ] + [(".github/workflows/ci.yml", "composite", lines.index("  composite:") + 1, "low")]
+                + [(".github/workflows/ci.yml", job, lines.index(f"  {job}:") + 4, "low")
+                   for job in ordinary_jobs]),
+            )
+            for finding in findings:
+                self.assertIn("retention-days: 7", finding["fix"])
+                self.assertIn("retention-days: 1", finding["fix"])
+            opportunities = ci_history._build_impact_ranked_opportunities(
+                repo_root=root, runs_count=1, cancelled_minutes=0,
+                flaky_jobs=[], shard_imbalance=[], job_stats={}, step_durations_by_job={},
+            )
+            retention = [item for item in opportunities if item["rule"] == rule]
+            self.assertEqual(len(retention), len(findings))
+            for item in retention:
+                self.assertEqual(item["est_minutes_saved_per_pr"], 0.0)
+        self.assertEqual(audit_ci.RULE_CATALOG[rule][0], "low")
+        self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
     def test_java_and_dotnet_cache_rules_and_boundaries(self) -> None:
         wf_yaml = """\
 name: JVM and .NET CI

@@ -2031,6 +2031,32 @@ def _audit_job_caches_and_footguns(
                     )
                 )
 
+    # Gates and aggregation jobs can upload routine CI artifacts too. Only
+    # skip non-CI workflows and jobs explicitly named for release operations.
+    release_artifact_job = bool(re.search(
+        r"(?:^|[-_ ])(?:release|publish|deploy|sign|promote|tag)(?:$|[-_ ])", job_label, re.I,
+    ))
+    if not non_ci and not release_artifact_job:
+        for step in expanded_steps:
+            if step.uses.lower().split("@", 1)[0] != "actions/upload-artifact":
+                continue
+            if step.with_map.get("retention-days", "").strip():
+                continue
+            # Expanded composite steps have line numbers in their own files,
+            # not in the workflow being reported.
+            line = step.line if any(step is direct for direct in job.steps) else job.line
+            findings.append(
+                Finding(
+                    rule="upload-artifact-missing-retention",
+                    severity="low",
+                    file=wf.path,
+                    line=line,
+                    job=job.job_id,
+                    message=f"Job `{job.job_id}` uploads artifacts without an explicit `retention-days` setting.",
+                    fix="Set `retention-days: 7` for short-lived CI artifacts, or `retention-days: 1` for intermediate build or shard-merge handoffs, instead of inheriting the configured default.",
+                )
+            )
+
     # 5z. actions/checkout with fetch-depth: 0 on PR/push test or build jobs
     if not is_release_job and (TEST_CMD_RE.search(all_runs) or FRONTEND_BUILD_CMD_RE.search(all_runs)):
         has_history_consumer = bool(HISTORY_CONSUMER_RE.search(all_runs)) or any(
@@ -3509,6 +3535,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "serial-coverage-pytest": ('medium', 'Coverage run serializes pytest across shards.'),
     "serial-needs-build-blocks-core": ('high', 'Serial dependency chain blocks core build jobs.'),
     "unsharded-playwright": ('medium', 'Playwright suite runs without sharding.'),
+    "upload-artifact-missing-retention": ('low', 'Routine CI artifact upload without explicit retention-days.'),
     "uv-cache-prunes-wheels": ('medium', 'setup-uv prune-cache strips prebuilt binary wheels.'),
     "vitest-low-heap-cap": ('medium', 'Inline NODE_OPTIONS --max-old-space-size cap below 1536 MB.'),
 }
