@@ -492,6 +492,7 @@ def _inspect_workflow_text(
         add_runner("golangci-lint", rel_wf)
     if re.search(r"\bnode\b[^\n;|&]*\s--test\b", low):
         add_runner("node_test", rel_wf)
+        _add_unique(stack_evidence["typescript-js"], rel_wf)
     if re.search(r"\bplaywright\s+(?:install|test)\b", low):
         _add_unique(stack_evidence["playwright"], rel_wf)
     if re.search(r"\bpostgres(?::\d+|\b)", low):
