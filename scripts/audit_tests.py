@@ -761,6 +761,27 @@ def _decorator_skip_kind(dec: ast.AST) -> str | None:
     return None
 
 
+_NETWORKIDLE_MESSAGE = "Playwright networkidle waits can stall on background requests."
+_NETWORKIDLE_FIX = "Use expect(locator).toBeVisible() or expect(locator).to_be_visible() instead."
+_NAVIGATION = {"goto", "reload", "go_back", "go_forward", "wait_for_url", "set_content"}
+
+
+def _waits_for_networkidle(node: ast.Call) -> bool:
+    method = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+    if method == "wait_for_load_state":
+        values = node.args[:1] + [kw.value for kw in node.keywords if kw.arg == "state"]
+    elif method in _NAVIGATION:
+        values = [kw.value for kw in node.keywords if kw.arg == "wait_until"]
+    else:
+        return False
+    return any(isinstance(v, ast.Constant) and v.value == "networkidle" for v in values)
+
+
+def _networkidle_finding(path: str, line: int) -> Finding:
+    return Finding("playwright-networkidle", "medium", path, line,
+                   _NETWORKIDLE_MESSAGE, _NETWORKIDLE_FIX)
+
+
 class _PythonTestVisitor(ast.NodeVisitor):
     def __init__(self, rel_path: str, is_conftest: bool, lines: list[str]) -> None:
         self.rel_path = rel_path
@@ -907,6 +928,9 @@ class _PythonTestVisitor(ast.NodeVisitor):
         if (chain == ["self", "assertTrue"] and node.args
                 and isinstance(node.args[0], ast.Constant) and node.args[0].value is True):
             self.findings.append(_vacuous_assertion(self.rel_path, node.lineno))
+
+        if _waits_for_networkidle(node):
+            self.findings.append(_networkidle_finding(self.rel_path, node.lineno))
 
         # 1. Fixed sleeps
         if chain in (["time", "sleep"], ["asyncio", "sleep"]) or (
@@ -1136,7 +1160,7 @@ def _audit_python_file(rel_path: str, path: Path, text: str) -> list[Finding]:
     try:
         tree = ast.parse(text, filename=rel_path)
     except SyntaxError:
-        return _audit_python_fallback(rel_path, is_conftest, _python_code(text).splitlines())
+        return _audit_python_fallback(rel_path, is_conftest, lines)
 
     visitor = _PythonTestVisitor(rel_path, is_conftest, lines)
     visitor.visit(tree)
@@ -1147,9 +1171,24 @@ def _audit_python_fallback(
     rel_path: str, is_conftest: bool, lines: list[str]
 ) -> list[Finding]:
     findings: list[Finding] = []
-    for line, trap in debug_traps(_python_code("\n".join(lines)), "py"):
+    if not lines:
+        return findings
+    masked_text = _python_code("\n".join(lines))
+    for line, trap in debug_traps(masked_text, "py"):
         findings.append(_debug_trap(rel_path, line, trap))
-    for idx, raw in enumerate(lines, start=1):
+    masked = masked_text.split("\n")
+    for idx, raw in enumerate(masked, start=1):
+        # An incomplete edit elsewhere can invalidate the module. Parse intact
+        # statements separately, ignoring comments and multiline string bodies.
+        if "networkidle" in lines[idx - 1] and "(" in raw:
+            try:
+                statement = ast.parse(lines[idx - 1].strip())
+            except SyntaxError:
+                pass
+            else:
+                for call in ast.walk(statement):
+                    if isinstance(call, ast.Call) and _waits_for_networkidle(call):
+                        findings.append(_networkidle_finding(rel_path, idx))
         stripped = raw.lstrip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -1203,6 +1242,37 @@ def _audit_python_fallback(
     return findings
 
 
+_JS_WAIT_TOKEN = re.compile(
+    r"\b(waitForLoadState|goto|reload|goBack|goForward|waitForURL|setContent)\s*\("
+    r"|[()]|\bwaitUntil\s*:"
+)
+_JS_IDLE_VALUE = re.compile(r"""\s*(['"`])networkidle\1\s*(?=[,})])""")
+
+
+def _js_networkidle_lines(cleaned: str) -> list[int]:
+    # Locate calls in masked code, then inspect only the argument value
+    # in the original comment-stripped source at the same offset.
+    code = _strip_c_style_comments(cleaned, blank_strings=True)
+    hits: list[int] = []
+    calls: list[tuple[str | None, int]] = []
+    line = 1
+    previous = 0
+    for token in _JS_WAIT_TOKEN.finditer(code):
+        line += code.count("\n", previous, token.start())
+        previous = token.start()
+        if token[0] == ")":
+            if calls:
+                calls.pop()
+        elif token[0].endswith("("):
+            calls.append((token[1], line))
+            if token[1] == "waitForLoadState" and _JS_IDLE_VALUE.match(cleaned, token.end()):
+                hits.append(line)
+        elif calls and calls[-1][0] not in (None, "waitForLoadState"):
+            if _JS_IDLE_VALUE.match(cleaned, token.end()):
+                hits.append(calls[-1][1])
+    return hits
+
+
 def _audit_js_ts_file(
     rel_path: str, text: str
 ) -> tuple[list[Finding], bool]:
@@ -1210,6 +1280,8 @@ def _audit_js_ts_file(
     cleaned = _strip_c_style_comments(text)
     uses_mocks = bool(JS_VITEST_MOCK_RE.search(cleaned))
     findings = _audit_vacuous(rel_path, text, "js")
+    if "networkidle" in cleaned:
+        findings.extend(_networkidle_finding(rel_path, n) for n in _js_networkidle_lines(cleaned))
     focus_names = js_focus_names(cleaned, precleaned=True)
     # A template literal can contain a whole example test. Keep the line-based
     # fallback for a stray backtick in a regex, which could hide later calls.
@@ -1880,6 +1952,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "cold-subprocess": ('high', 'Test launches a cold subprocess instead of reusing an in-process call.'),
     "debug-trap-in-test": ('high', 'Interactive debugging stop (breakpoint, set_trace, page.pause, debugger) left in a test.'),
     "django-flush-without-cache-clear": ('medium', 'Django flush in conftest.py without clearing ORM caches via clear_cache().'),
+    "playwright-networkidle": ("medium", _NETWORKIDLE_MESSAGE),
     "fixed-sleep": ('high', 'Test uses a fixed sleep instead of event/condition synchronization.'),
     "focused-test": ('high', 'Focused test marker (.only / fit / fdescribe) left in the suite.'),
     "go-setenv-with-parallel": ('high', 't.Setenv used in a parallel Go test.'),
