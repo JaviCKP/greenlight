@@ -1230,6 +1230,40 @@ def assertion_examples(name: str, real: str, calls: tuple[str, ...]) -> str:
 
 
 class AuditTestsSuiteTests(unittest.TestCase):
+    def test_networkidle_python_and_fallback(self):
+        source = """
+page.wait_for_load_state("networkidle")
+page.wait_for_load_state(state="networkidle")
+page.goto("/app", wait_until="networkidle")
+page.wait_for_load_state("load")
+page.reload(wait_until="domcontentloaded")
+# page.goto("/", wait_until="networkidle")
+print('page.wait_for_load_state("networkidle")')
+other(wait_until="networkidle")
+"""
+        for suffix in ("", "if broken syntax"):
+            findings = audit_tests._audit_python_file("test_ui.py", Path("test_ui.py"), source + suffix)
+            self.assertEqual([(f.line, f.severity) for f in findings if f.rule == "playwright-networkidle"],
+                             [(2, "medium"), (3, "medium"), (4, "medium")])
+
+    def test_networkidle_javascript_only_in_calls(self):
+        source = """
+page.waitForLoadState('networkidle');
+page.goto('/app', {waitUntil: "networkidle"});
+page.waitForURL(/home/, {
+    waitUntil: `networkidle`
+});
+page.waitForLoadState('domcontentloaded');
+// page.waitForLoadState('networkidle')
+/* page.goto('/', { waitUntil: "networkidle" }) */
+console.log("page.waitForLoadState('networkidle')");
+console.log({waitUntil: 'networkidle'});
+"""
+        findings, _ = audit_tests._audit_js_ts_file("home.spec.ts", source)
+        self.assertEqual([(f.line, f.severity) for f in findings if f.rule == "playwright-networkidle"],
+                         [(2, "medium"), (3, "medium"), (4, "medium")])
+
+
     def test_vacuous_assertions_only_in_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
