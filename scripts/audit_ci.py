@@ -3109,9 +3109,32 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
     reported_missing_mount = False
     pip_no_cache_env = False
 
+    declared_stages: set[str] = set()
     for lineno, inst in instructions:
         upper_head = inst.split(None, 1)[0].upper() if inst.split() else ""
         if upper_head == "FROM":
+            parts = inst.split()[1:]
+            while parts and parts[0].startswith("--"):
+                parts.pop(0)
+            if not parts:
+                continue
+            image = parts[0]
+            leaf = image.rsplit("/", 1)[-1]
+            if (
+                image.lower() != "scratch"
+                and image.lower() not in declared_stages
+                and "$" not in image
+                and "@" not in image
+                and (":" not in leaf or leaf.lower().endswith(":latest"))
+            ):
+                findings.append(Finding(
+                    rule="dockerfile-floating-base-image", severity="low",
+                    file=rel_path, line=lineno, job="(dockerfile)",
+                    message="Docker base image floats on latest or omits a version tag.",
+                    fix="Pin the FROM image to an explicit version tag or digest.",
+                ))
+            if len(parts) >= 3 and parts[1].lower() == "as":
+                declared_stages.add(parts[2].lower())
             broad_copy_line = None
             reported_copy_before_deps = False
             pip_no_cache_env = False
@@ -3495,6 +3518,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "cargo-incremental-with-sccache": ('high', 'Cargo incremental compilation enabled alongside sccache.'),
     "checkout-full-history-in-pr": ('low', 'actions/checkout uses fetch-depth: 0 on a test/build job that does not inspect git history.'),
     "ci-masked-failure": ('high', 'Test step or command swallows its exit status with || true or continue-on-error.'),
+    "dockerfile-floating-base-image": ('low', 'Docker base image floats on latest or omits a version tag.'),
     "circleci-floating-docker-image": ('low', 'CircleCI Docker executor image floats on latest or omits a version tag.'),
     "circleci-missing-cache": ('medium', 'CircleCI job installs dependencies or builds without restore_cache/save_cache.'),
     "circleci-missing-no-output-timeout": ('low', 'CircleCI test/build job omits no_output_timeout.'),

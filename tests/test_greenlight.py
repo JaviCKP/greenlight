@@ -575,6 +575,27 @@ class DetectStackTests(unittest.TestCase):
 
 
 class AuditCiTests(unittest.TestCase):
+    def test_dockerfile_floating_base_images(self):
+        text = """FROM python:latest
+FROM node
+FROM --platform=linux/amd64 ubuntu:LATEST as Build
+FROM python:3.12-slim
+FROM localhost:5000/app:1.0
+FROM localhost:5000/app
+FROM ubuntu@sha256:abcd
+FROM SCRATCH
+FROM build
+FROM ${BASE_IMAGE}
+FROM ubuntu:latest@sha256:abcd
+"""
+        findings = audit_ci.audit_dockerfile("Dockerfile", text, has_dockerignore=True)
+        rule = "dockerfile-floating-base-image"
+        self.assertEqual([(f.line, f.severity) for f in findings if f.rule == rule],
+                         [(i, "low") for i in (1, 2, 3, 6)])
+        self.assertIn(rule, audit_ci.RULE_CATALOG)
+        self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
+
     def test_upload_artifact_missing_retention(self) -> None:
         rule = "upload-artifact-missing-retention"
         workflow = """\

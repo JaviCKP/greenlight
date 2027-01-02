@@ -89,6 +89,7 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "azure-missing-timeout": (2.0, 5.0, 0.1),
     "bitbucket-missing-max-time": (2.0, 5.0, 0.1),
     "circleci-missing-no-output-timeout": (2.0, 5.0, 0.1),
+    "dockerfile-floating-base-image": (2.0, 5.0, 0.1),
     "circleci-floating-docker-image": (2.0, 5.0, 0.1),
     "missing-bun-cache": (2.0, 4.0, 0.3),
     "outdated-eol-action": (2.0, 5.0, 0.1),
