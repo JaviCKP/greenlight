@@ -595,6 +595,23 @@ FROM ubuntu:latest@sha256:abcd
         self.assertIn(rule, audit_ci.RULE_CATALOG)
         self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
 
+    def test_dockerfile_floating_base_image_heredoc_escape_and_quotes(self) -> None:
+        rule = "dockerfile-floating-base-image"
+        heredoc_df = (
+            "FROM alpine:3.21\n"
+            "COPY <<EOF /example.Dockerfile\n"
+            "FROM python\n"
+            "EOF\n"
+            'FROM "scratch"\n'
+            'FROM "python:latest"\n'
+        )
+        findings = audit_ci.audit_dockerfile("Dockerfile", heredoc_df, has_dockerignore=True)
+        self.assertEqual([(f.line, f.severity) for f in findings if f.rule == rule], [(6, "low")])
+
+        escape_df = "# escape=`\nFROM `\n    python:3.12\n"
+        escape_findings = audit_ci.audit_dockerfile("Dockerfile", escape_df, has_dockerignore=True)
+        self.assertEqual([f for f in escape_findings if f.rule == rule], [])
+
 
     def test_upload_artifact_missing_retention(self) -> None:
         rule = "upload-artifact-missing-retention"
