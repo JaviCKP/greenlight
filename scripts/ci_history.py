@@ -1052,15 +1052,26 @@ def _testcase_to_nodeid(classname: str, name: str) -> str:
     return f"{cls}::{tname}"
 
 
-def parse_junit_xml_text(xml_text: str) -> dict[str, float]:
+def parse_junit_xml_text(xml_text: str | bytes) -> dict[str, float]:
     """Parse a JUnit XML document and return {nodeid: duration_seconds}."""
     durations: dict[str, float] = {}
-    if "testcase" not in xml_text:
-        return durations
+    # Let ElementTree read the XML declaration or byte order mark before decoding.
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return durations
+    except (ET.ParseError, LookupError, ValueError):
+        if isinstance(xml_text, str):
+            return durations
+        # Expat cannot decode some multibyte encodings supported by Python.
+        declaration = re.match(
+            br"""<\?xml\s+[^>]*?\bencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""",
+            xml_text.removeprefix(b"\xef\xbb\xbf"),
+        )
+        encoding = declaration.group(1).decode("ascii") if declaration else "utf-8-sig"
+        try:
+            root = ET.fromstring(xml_text.decode(encoding, errors="replace"))
+        except (ET.ParseError, LookupError, ValueError):
+            print("Warning: skipping unreadable JUnit XML report", file=sys.stderr)
+            return durations
 
     # ElementTree expands both default and prefixed namespaces to {uri}tag.
     namespace = root.tag[:root.tag.rfind("}") + 1]
@@ -1141,8 +1152,7 @@ def generate_durations_from_paths(
     merged: dict[str, float] = {}
     parsed_files = 0
     for xf in xml_files:
-        text = xf.read_text(encoding="utf-8", errors="ignore")
-        parsed = parse_junit_xml_text(text)
+        parsed = parse_junit_xml_text(xf.read_bytes())
         if parsed:
             parsed_files += 1
             for k, v in parsed.items():
@@ -1208,8 +1218,7 @@ def generate_durations_from_main(
                 for member in zf.namelist():
                     if not member.lower().endswith(".xml"):
                         continue
-                    text = zf.read(member).decode("utf-8", errors="ignore")
-                    parsed = parse_junit_xml_text(text)
+                    parsed = parse_junit_xml_text(zf.read(member))
                     for k, v in parsed.items():
                         merged[k] = max(merged.get(k, 0.0), v)
             artifacts_used.append(str(art.get("name")))
