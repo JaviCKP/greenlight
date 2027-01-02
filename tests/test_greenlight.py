@@ -575,6 +575,44 @@ class DetectStackTests(unittest.TestCase):
 
 
 class AuditCiTests(unittest.TestCase):
+    def test_dockerfile_floating_base_images(self):
+        text = """FROM python:latest
+FROM node
+FROM --platform=linux/amd64 ubuntu:LATEST as Build
+FROM python:3.12-slim
+FROM localhost:5000/app:1.0
+FROM localhost:5000/app
+FROM ubuntu@sha256:abcd
+FROM SCRATCH
+FROM build
+FROM ${BASE_IMAGE}
+FROM ubuntu:latest@sha256:abcd
+"""
+        findings = audit_ci.audit_dockerfile("Dockerfile", text, has_dockerignore=True)
+        rule = "dockerfile-floating-base-image"
+        self.assertEqual([(f.line, f.severity) for f in findings if f.rule == rule],
+                         [(i, "low") for i in (1, 2, 3, 6)])
+        self.assertIn(rule, audit_ci.RULE_CATALOG)
+        self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
+    def test_dockerfile_floating_base_image_heredoc_escape_and_quotes(self) -> None:
+        rule = "dockerfile-floating-base-image"
+        heredoc_df = (
+            "FROM alpine:3.21\n"
+            "COPY <<EOF /example.Dockerfile\n"
+            "FROM python\n"
+            "EOF\n"
+            'FROM "scratch"\n'
+            'FROM "python:latest"\n'
+        )
+        findings = audit_ci.audit_dockerfile("Dockerfile", heredoc_df, has_dockerignore=True)
+        self.assertEqual([(f.line, f.severity) for f in findings if f.rule == rule], [(6, "low")])
+
+        escape_df = "# escape=`\nFROM `\n    python:3.12\n"
+        escape_findings = audit_ci.audit_dockerfile("Dockerfile", escape_df, has_dockerignore=True)
+        self.assertEqual([f for f in escape_findings if f.rule == rule], [])
+
+
     def test_upload_artifact_missing_retention(self) -> None:
         rule = "upload-artifact-missing-retention"
         workflow = """\
@@ -1229,6 +1267,46 @@ def assertion_examples(name: str, real: str, calls: tuple[str, ...]) -> str:
     return f'{comment} {examples}\n"{examples}"\n{real}\n'
 
 
+DEBUG_TRAPS = {
+    "test_cart.py": ("breakpoint()", "pdb.set_trace()", "ipdb.set_trace()", "pudb.set_trace()",
+                     "page.pause()", "self.page.pause()", "import pdb; pdb.set_trace()"),
+    "cart.test.js": ("await page.pause();", "this.page.pause()", "debugger;", "debugger",
+                     "if (slow) { debugger }", "debugger; // look here", "if (slow) debugger;",
+                     "else debugger;", "await page.pause\n();"),
+}
+# None of these stops a run.
+DEBUG_LOOKALIKES = {
+    "test_cart.py": (
+        "# breakpoint()\n"
+        "x = 1  # pdb.set_trace()\n"
+        "HELP = 'call breakpoint() or page.pause()'\n"
+        'DOC = """\npdb.set_trace()\nbreakpoint()\n"""\n'
+        "custom_breakpoint()\n"
+        "media.pause()\n"
+        "homepage.pause()\n"
+        "editor.breakpoint(3)\n"
+        "editor().breakpoint(3)\n"
+        "debugger = None\n"
+        "editor. breakpoint(3)\n"
+        "def  breakpoint():\n    pass\n"
+    ),
+    "cart.test.js": (
+        "// debugger;\n"
+        "/* page.pause()\ndebugger;\n*/\n"
+        "const help = 'type debugger; or page.pause()';\n"
+        "const page1 = `\ndebugger;\nawait page.pause();\n`;\n"
+        "obj.debugger;\n"
+        "const names = { debugger: 1 };\n"
+        "$debugger;\n"
+        "obj. debugger;\n"
+        "obj.\n  debugger;\n"
+        "const pattern = /debugger;/;\n"
+        "media.pause();\n"
+        "custom_breakpoint();\n"
+    ),
+}
+
+
 class AuditTestsSuiteTests(unittest.TestCase):
     def test_networkidle_python_and_fallback(self):
         source = """
@@ -1279,6 +1357,34 @@ console.log({waitUntil: 'networkidle'});
                  for f in findings if f["rule"] == "vacuous-assertion"],
                 expected,
             )
+
+    def _debug_traps(self, name: str, source: str) -> list[tuple[int, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / name).write_text(source, encoding="utf-8")
+            findings = audit_tests.audit_tests(Path(tmp))["findings"]
+        return [(f["line"], f["severity"]) for f in findings if f["rule"] == "debug-trap-in-test"]
+
+    def test_debug_traps_in_complete_and_incomplete_python(self) -> None:
+        # The second source does not parse, so the line-based fallback reads it.
+        for suffix in ("", "def incomplete(:\n"):
+            for call in DEBUG_TRAPS["test_cart.py"]:
+                with self.subTest(call=call, suffix=suffix):
+                    source = f"{DEBUG_LOOKALIKES['test_cart.py']}def test_cart(page):\n    {call}\n"
+                    self.assertEqual(self._debug_traps("test_cart.py", source + suffix), [(source.count("\n"), "high")])
+
+    def test_debug_traps_in_js_and_ts(self) -> None:
+        for name in ("cart.test.js", "cart.spec.ts"):
+            for call in DEBUG_TRAPS["cart.test.js"]:
+                with self.subTest(name=name, call=call):
+                    before = DEBUG_LOOKALIKES["cart.test.js"]
+                    self.assertEqual(
+                        self._debug_traps(name, f"{before}{call}\n"), [(before.count("\n") + 1, "high")]
+                    )
+
+    def test_debug_traps_ignore_an_unfinished_python_string(self) -> None:
+        for quotes in ('"""', "'''"):
+            source = f"breakpoint()\ndef test_cart():\n    {quotes}example\n    breakpoint()\n"
+            self.assertEqual(self._debug_traps("test_cart.py", source), [(1, "high")])
 
     def test_vacuous_python_checks_in_complete_and_incomplete_source(self) -> None:
         path = Path("test_cart.py")
@@ -1765,6 +1871,48 @@ class GuardrailHookTests(unittest.TestCase):
         self.assertIsNone(edit("test_cart.py", "", "assert(true)"))
         self.assertIsNone(edit("cart.test.ts", "", "/*\nassert.ok(true)\n*/"))
         self.assertIsNone(edit("cart_test.go", "", "var example = `example\nassert.True(t, true)\n`"))
+
+    def test_warns_on_newly_introduced_debug_traps(self) -> None:
+        def edit(name: str, old: str, new: str) -> str | None:
+            return guardrail_hook.check_payload(
+                {"tool_name": "Edit", "tool_input": {"file_path": f"tests/{name}", "old_string": old, "new_string": new}}
+            )
+
+        for name, calls in DEBUG_TRAPS.items():
+            clean = DEBUG_LOOKALIKES[name]
+            self.assertIsNone(edit(name, "", clean))
+            for call in calls:
+                with self.subTest(name=name, call=call):
+                    self.assertIn("debug trap", edit(name, clean, clean + call) or "")
+                    self.assertIsNone(edit(name, call, call + "\n" + clean))  # it was there before
+                    self.assertIsNone(edit(name, clean + call, clean))  # removing it is welcome
+                    self.assertIn("debug trap", edit(name, call, f"{call}\n{call}") or "")  # a second one
+        self.assertIsNone(edit("cart.test.js", "debugger;", "debugger; work();"))
+        self.assertIsNone(edit("test_cart.py", "breakpoint()", "breakpoint(); x = 1"))
+        for name in ("cart_test.go", "test_cart.py"):
+            self.assertIsNone(edit(name, "", "debugger\n"))
+        self.assertIsNone(edit("cart_test.go", "", "breakpoint()\n"))
+
+    def test_debug_trap_inside_a_comment_or_string_of_the_file_stays_silent(self) -> None:
+        cases = (
+            ("cart.test.js", "/*\n{}\n*/\nwork();\n", "debugger;"),
+            ("cart.test.js", "const example = `\n{}\n`;\n", "await page.pause();"),
+            ("test_cart.py", '"""\n{}\n"""\nwork()\n', "breakpoint()"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, around, call in cases:
+                for text, expected in ((around.format(call), None), (around.format("x") + call, "debug trap")):
+                    with self.subTest(name=name, text=text):
+                        path = Path(tmp) / name
+                        path.write_text(text, encoding="utf-8")
+                        found = guardrail_hook.check_payload(
+                            {"hook_event_name": "PostToolUse", "tool_name": "Edit",
+                             "tool_input": {"file_path": str(path), "old_string": "old text", "new_string": call}}
+                        )
+                        if expected is None:
+                            self.assertIsNone(found)
+                        else:
+                            self.assertIn(expected, found or "")
 
     def test_warns_on_newly_introduced_sleeps_and_skips(self) -> None:
         cases = [
@@ -3817,6 +3965,42 @@ jobs:
             ci_history.generate_durations_from_paths([report], output=output)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_a.py::test_a": 2.5})
 
+    def test_junit_invalid_byte_in_output_keeps_timing(self) -> None:
+        report = (
+            b'<testsuite><testcase file="a.py" name="test_a" time="2">'
+            b'<system-out>log: \xff</system-out></testcase></testsuite>'
+        )
+        self.assertEqual(ci_history.parse_junit_xml_text(report), {"a.py::test_a": 2.0})
+
+    def test_junit_multibyte_declaration_keeps_name(self) -> None:
+        for encoding in ("shift_jis", "gbk"):
+            with self.subTest(encoding=encoding):
+                report = (
+                    f'<?xml version="1.0" encoding="{encoding}"?>'
+                    '<testsuite><testcase file="a.py" name="test_日本" time="3"/></testsuite>'
+                ).encode(encoding)
+                self.assertEqual(ci_history.parse_junit_xml_text(report), {"a.py::test_日本": 3.0})
+
+    def test_junit_unknown_encoding_warns_and_skips_report(self) -> None:
+        report = b'<?xml version="1.0" encoding="unknown-codec"?><testsuite/>'
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ci_history.parse_junit_xml_text(report), {})
+        self.assertIn("skipping unreadable JUnit XML", err.getvalue())
+
+    def test_junit_declared_encoding_keeps_distinct_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.xml"
+            report.write_bytes((
+                '<?xml version="1.0" encoding="ISO-8859-1"?>'
+                '<testsuite><testcase file="test.py" name="test_caf" time="1"/>'
+                '<testcase file="test.py" name="test_café" time="2"/></testsuite>'
+            ).encode("iso-8859-1"))
+            output = Path(tmp) / "durations.json"
+            ci_history.generate_durations_from_paths([report], output=output)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {
+                "test.py::test_caf": 1.0, "test.py::test_café": 2.0,
+            })
+
     def test_junit_prefixed_artifact_keeps_durations(self) -> None:
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as zf:
@@ -3825,6 +4009,9 @@ jobs:
                 '<j:testcase file="test_b.py" name="test_b" time="3"/>'
                 '</j:testsuite>'
             ))
+            zf.writestr("utf16.xml", (
+                '<testsuite><testcase file="test_c.py" name="test_東京" time="4"/></testsuite>'
+            ).encode("utf-16"))
         responses = [
             {"workflow_runs": [{"id": 1}]},
             {"artifacts": [{"name": "junit", "archive_download_url": "archive"}]},
@@ -3833,7 +4020,9 @@ jobs:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ci_history, "_gh_api_get", side_effect=responses):
             output = Path(tmp) / "durations.json"
             ci_history.generate_durations_from_main("owner/repo", output=output)
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"test_b.py::test_b": 3.0})
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {
+                "test_b.py::test_b": 3.0, "test_c.py::test_東京": 4.0,
+            })
 
     def test_junit_file_keeps_pytest_classes_in_shard_durations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -5578,6 +5767,28 @@ jobs:
 
 
 class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
+    def test_node_test_workflow_without_package_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow = root / ".github" / "workflows" / "ci.yml"
+            workflow.parent.mkdir(parents=True)
+            (root / "check.test.mjs").write_text(
+                'import assert from "node:assert/strict";\nassert.equal(1 + 1, 2);\n',
+                encoding="utf-8",
+            )
+            steps = "jobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "
+            workflow.write_text(steps + "node check.test.mjs\n", encoding="utf-8")
+            self.assertNotIn("typescript-js", detect_stack.detect_repo(root)["stacks"])
+
+            workflow.write_text(steps + "node --test\n", encoding="utf-8")
+            data = detect_stack.detect_repo(root)
+            self.assertIn("node_test", data["runners"])
+            self.assertIn("typescript-js", data["stacks"])
+            self.assertEqual(
+                data["baseline_commands"]["typescript-js"]["baseline"],
+                "node --test --test-reporter=spec",
+            )
+
     def test_detect_stack_node_test_via_package_json_imports_and_workflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Detected via package.json scripts ("node --test")

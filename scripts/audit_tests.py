@@ -123,7 +123,7 @@ JS_FOCUS_FN_RE = re.compile(r"(?<![.$\w])(fit|fdescribe)\s*\(")
 JS_NODE_TEST_IMPORT_RE = re.compile(r"""\bfrom\s*['"]node:test['"]|\brequire\s*\(\s*['"]node:test['"]\s*\)""")
 # A word every JS focus/skip marker contains (here and in verify_integrity.py): lines
 # without one are not blanked.
-JS_MARKER_HINT_RE = re.compile(r"\b(?:wait|waitForTimeout|wait_for_timeout|only|skip|todo|fixme|fail|fit|fdescribe|xit|xtest|xdescribe)\b")
+JS_MARKER_HINT_RE = re.compile(r"\b(?:wait|waitForTimeout|wait_for_timeout|only|skip|todo|fixme|fail|fit|fdescribe|xit|xtest|xdescribe|pause|debugger)\b")
 # The characters str.splitlines() breaks on: kept when string contents are blanked, so
 # line numbers stay the same.
 _LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
@@ -186,6 +186,16 @@ SCALA_SLEEP_RE = re.compile(r"\bThread\.sleep\s*\(")
 # XCTest XCTSkip / XCTSkipUnless and Swift Testing @Test(.disabled(...)).
 SWIFT_SKIP_RE = re.compile(r"\bXCTSkip(?:Unless|If)?\s*\(|@Test\s*\([^)]*\.disabled\b")
 SWIFT_SLEEP_RE = re.compile(r"\b(?:Thread|Task)\.sleep\s*\(|(?<![\w.])usleep\s*\(")
+
+# Interactive stops left from debugging: a headless run waits there until its timeout.
+# Matched on code without comments and strings, here and in guardrail_hook.py.
+DEBUG_TRAP_RE = {
+    "py": re.compile(r"(?<!\w)(?:breakpoint|(?:pdb|ipdb|pudb)\.set_trace|page\.pause)(?=[ \t]*\()"),
+    "js": re.compile(r"\bpage\.pause(?=\s*\()|(?<![\w$])debugger(?=[ \t]*(?:[;}]|$))", re.M),
+}
+# What can stand before a `debugger` statement on its line. Anything else makes it a
+# property, or a part of a regular expression such as /debugger;/.
+JS_BEFORE_STATEMENT_RE = re.compile(r"(?:^|[;{}):]|\belse|\bdo)\s*$")
 
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
@@ -943,6 +953,13 @@ class _PythonTestVisitor(ast.NodeVisitor):
                 "Use web-first assertions (`expect(locator).to_be_visible()`) or `wait_for_response()`.",
             )
 
+        if (
+            (isinstance(node.func, ast.Name) and node.func.id == "breakpoint")
+            or chain in (["pdb", "set_trace"], ["ipdb", "set_trace"], ["pudb", "set_trace"])
+            or chain[-2:] == ["page", "pause"]
+        ):
+            self.findings.append(_debug_trap(self.rel_path, node.lineno, ".".join(chain[-2:])))
+
         # 2. Cold subprocess & per-test browser launch (skip conftest.py session/worker setup)
         if not self.is_conftest:
             if chain == ["subprocess", "Popen"] or (
@@ -1075,8 +1092,13 @@ def _python_code(text: str) -> str:
                 # Keep a value after return so the hook won't flag a bare return.
                 value = '""' if token.type == tokenize.STRING and row == start else ""
                 lines[row - 1] = line[:lo] + value.ljust(hi - lo) + line[hi:]
-    except (tokenize.TokenError, IndentationError):
-        pass  # Keep the tokens read before the syntax error.
+    except (tokenize.TokenError, IndentationError) as error:
+        # Keep the tokens read before the syntax error. An unfinished string runs to the end.
+        if isinstance(error, tokenize.TokenError) and "string" in error.args[0]:
+            row = error.args[1][0]
+            opening = re.search(r"\"{3}|'{3}", lines[row - 1])
+            if opening:
+                lines[row - 1:] = [lines[row - 1][:opening.start()] + '""'] + [""] * (len(lines) - row)
     return "\n".join(lines)
 
 
@@ -1102,6 +1124,36 @@ def _audit_vacuous(rel_path: str, text: str, lang: str, *, cleaned: bool = False
     return [_vacuous_assertion(rel_path, line) for line, _ in vacuous_assertions(text, lang, cleaned=cleaned)]
 
 
+def debug_traps(code: str, lang: str) -> list[tuple[int, str]]:
+    """Line numbers and names of the interactive stops in code whose comments and strings are blanked."""
+    traps = []
+    line, offset = 1, 0
+    for match in DEBUG_TRAP_RE[lang].finditer(code):
+        name, start = match.group(), match.start()
+        line += code.count("\n", offset, start)
+        offset = start
+        if name in ("breakpoint", "debugger"):
+            before = code[max(0, start - 200):start]
+            # `editor. breakpoint()` and `obj.debugger` are names of something else.
+            if before.rstrip().endswith(".") or re.search(r"\bdef\s+$", before):
+                continue
+            if lang == "js" and not JS_BEFORE_STATEMENT_RE.search(before.rpartition("\n")[2]):
+                continue
+        traps.append((line, name))
+    return traps
+
+
+def _debug_trap(rel_path: str, line: int, call: str) -> Finding:
+    return Finding(
+        rule="debug-trap-in-test",
+        severity="high",
+        file=rel_path,
+        line=line,
+        message=f"Debugging stop `{call}` can hang a headless run until its timeout.",
+        fix="Remove it. To debug locally, use `pytest --pdb` or `npx playwright test --debug`, which change no file.",
+    )
+
+
 def _audit_python_file(rel_path: str, path: Path, text: str) -> list[Finding]:
     is_conftest = path.name == "conftest.py"
     lines = text.splitlines()
@@ -1119,7 +1171,12 @@ def _audit_python_fallback(
     rel_path: str, is_conftest: bool, lines: list[str]
 ) -> list[Finding]:
     findings: list[Finding] = []
-    masked = _python_code("\n".join(lines)).split("\n")
+    if not lines:
+        return findings
+    masked_text = _python_code("\n".join(lines))
+    for line, trap in debug_traps(masked_text, "py"):
+        findings.append(_debug_trap(rel_path, line, trap))
+    masked = masked_text.split("\n")
     for idx, raw in enumerate(masked, start=1):
         # An incomplete edit elsewhere can invalidate the module. Parse intact
         # statements separately, ignoring comments and multiline string bodies.
@@ -1230,11 +1287,14 @@ def _audit_js_ts_file(
     # fallback for a stray backtick in a regex, which could hide later calls.
     template_code = _strip_c_style_comments(text, blank_strings=True) if cleaned.count("`") >= 2 else ""
     marker_lines = template_code.splitlines() if template_code.count("`") % 2 == 0 else []
+    code_lines = marker_lines or [js_marker_code(line) for line in cleaned.splitlines()]
+    for trap_line, trap in debug_traps("\n".join(code_lines), "js"):
+        findings.append(_debug_trap(rel_path, trap_line, trap))
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
             continue
-        code = marker_lines[idx - 1] if marker_lines else js_marker_code(line)
+        code = code_lines[idx - 1]
         if JS_FIXED_SLEEP_RE.search(code):
             findings.append(
                 Finding(
@@ -1890,6 +1950,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "autouse-mktemp": ('high', 'tmp_path_factory.mktemp called inside an autouse=True fixture in conftest.py.'),
     "brittle-magic-count": ('medium', 'Test asserts a hard-coded count that breaks on unrelated additions.'),
     "cold-subprocess": ('high', 'Test launches a cold subprocess instead of reusing an in-process call.'),
+    "debug-trap-in-test": ('high', 'Interactive debugging stop (breakpoint, set_trace, page.pause, debugger) left in a test.'),
     "django-flush-without-cache-clear": ('medium', 'Django flush in conftest.py without clearing ORM caches via clear_cache().'),
     "playwright-networkidle": ("medium", _NETWORKIDLE_MESSAGE),
     "fixed-sleep": ('high', 'Test uses a fixed sleep instead of event/condition synchronization.'),

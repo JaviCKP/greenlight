@@ -2944,24 +2944,51 @@ _DOCKER_CACHEABLE_INSTALL_RE = re.compile(
 )
 
 
+_DOCKER_ESCAPE_DIRECTIVE_RE = re.compile(r"^#\s*escape\s*=\s*([\\`])\s*$", re.I)
+_DOCKER_HEREDOC_RE = re.compile(
+    r"<<(-)?(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\2|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
 def _join_dockerfile_continuations(text: str) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     buf: list[str] = []
     start_ln = 0
+    escape = "\\"
+    in_header = True
+    heredocs: list[tuple[str, bool]] = []
     for idx, raw in enumerate(text.splitlines(), start=1):
+        if heredocs:
+            delim, strip_tabs = heredocs[0]
+            candidate = raw.lstrip("\t") if strip_tabs else raw
+            if candidate == delim:
+                heredocs.pop(0)
+            continue
         stripped = raw.strip()
+        if in_header:
+            if stripped.startswith("#"):
+                m = _DOCKER_ESCAPE_DIRECTIVE_RE.match(stripped)
+                if m:
+                    escape = m.group(1)
+                continue
+            in_header = False
         if not buf:
             if not stripped or stripped.startswith("#"):
                 continue
             start_ln = idx
         if stripped.startswith("#"):
             continue
-        if stripped.endswith("\\"):
+        if stripped.endswith(escape):
             buf.append(stripped[:-1].rstrip())
         else:
             buf.append(stripped)
-            out.append((start_ln, " ".join(buf)))
+            inst = " ".join(buf)
+            out.append((start_ln, inst))
             buf = []
+            head = inst.split(None, 1)[0].upper() if inst.split() else ""
+            if head in {"RUN", "COPY"}:
+                for hm in _DOCKER_HEREDOC_RE.finditer(inst):
+                    heredocs.append((hm.group(3) or hm.group(4), bool(hm.group(1))))
     if buf:
         out.append((start_ln, " ".join(buf)))
     return out
@@ -3109,9 +3136,32 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
     reported_missing_mount = False
     pip_no_cache_env = False
 
+    declared_stages: set[str] = set()
     for lineno, inst in instructions:
         upper_head = inst.split(None, 1)[0].upper() if inst.split() else ""
         if upper_head == "FROM":
+            parts = inst.split()[1:]
+            while parts and parts[0].startswith("--"):
+                parts.pop(0)
+            if parts:
+                image = parts[0].strip("\"'")
+                leaf = image.rsplit("/", 1)[-1]
+                if (
+                    image
+                    and image.lower() != "scratch"
+                    and image.lower() not in declared_stages
+                    and "$" not in image
+                    and "@" not in image
+                    and (":" not in leaf or leaf.lower().endswith(":latest"))
+                ):
+                    findings.append(Finding(
+                        rule="dockerfile-floating-base-image", severity="low",
+                        file=rel_path, line=lineno, job="(dockerfile)",
+                        message="Docker base image floats on latest or omits a version tag.",
+                        fix="Pin the FROM image to an explicit version tag or digest.",
+                    ))
+                if len(parts) >= 3 and parts[1].lower() == "as":
+                    declared_stages.add(parts[2].strip("\"'").lower())
             broad_copy_line = None
             reported_copy_before_deps = False
             pip_no_cache_env = False
@@ -3495,6 +3545,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "cargo-incremental-with-sccache": ('high', 'Cargo incremental compilation enabled alongside sccache.'),
     "checkout-full-history-in-pr": ('low', 'actions/checkout uses fetch-depth: 0 on a test/build job that does not inspect git history.'),
     "ci-masked-failure": ('high', 'Test step or command swallows its exit status with || true or continue-on-error.'),
+    "dockerfile-floating-base-image": ('low', 'Docker base image floats on latest or omits a version tag.'),
     "circleci-floating-docker-image": ('low', 'CircleCI Docker executor image floats on latest or omits a version tag.'),
     "circleci-missing-cache": ('medium', 'CircleCI job installs dependencies or builds without restore_cache/save_cache.'),
     "circleci-missing-no-output-timeout": ('low', 'CircleCI test/build job omits no_output_timeout.'),
